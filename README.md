@@ -22,7 +22,9 @@ an installer prompt, enter uppercase `Y`.
 `--force` skips all interactive confirmations. The installer's exact caution is
 `skip user validation (CAUTION: script will overwrite existing files)`.
 
-The installer deploys the profile and its `Psmux-Init.ps1` companion.
+The installer deploys the profile and the repository's
+`tools/Initialize-PsmuxWorkspace.ps1` companion, which it installs as
+`Psmux-Init.ps1`.
 
 ## Usage
 
@@ -74,10 +76,26 @@ Pester and PSScriptAnalyzer versions when you first set up the development
 environment, then run the checks from the repository root.
 
 ```powershell
-pwsh -NoProfile -File ./tools/Install-ProfileValidationTools.ps1
+pwsh -NoProfile -File ./tools/Install-ProfileValidationToolset.ps1
 pwsh -NoProfile -NonInteractive -File ./tools/Test-ProfileQuality.ps1
 ```
 
 The checks parse scripts, run PSScriptAnalyzer and execute the Pester tests.
 They write reports to `tools/reports/` by default. Validate the live Windows
 and PSMux behavior separately.
+
+### Script naming exceptions
+
+Scripts that perform a main action use `Verb-Noun.ps1` with an approved verb
+and a precise singular noun in PascalCase.
+
+- **PowerShell profiles.** The versioned `Microsoft.PowerShell_profile.ps1`,
+  profile filenames resolved through `$PROFILE`, and the optional
+  `Microsoft.PowerShell_profile.local.ps1` keep their established names. Test
+  fixtures that reproduce these installed profiles use the same names.
+- **Pester suites.** Use `Verb-Noun.Tests.ps1`. The `Verb-Noun` base follows
+  the script naming convention, and `.Tests.ps1` supports Pester discovery.
+- **PSMux companion.** Custom `--profile` packages can provide an adjacent
+  `psmux-init.ps1`. The installer uses `Psmux-Init.ps1` for the deployed file
+  on Windows and for installations from the repository. For custom packages on
+  other platforms, it uses `psmux-init.ps1`.

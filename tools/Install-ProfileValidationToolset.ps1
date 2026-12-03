@@ -7,15 +7,15 @@
     privilèges. Ne désinstalle aucune autre version. -WhatIf ne fait aucune requête
     réseau ni installation. Les confirmations de PSGallery restent éventuelles.
 .EXAMPLE
-    pwsh -NoProfile -File .\Install-ProfileValidationTools.ps1 -WhatIf
+    pwsh -NoProfile -File .\Install-ProfileValidationToolset.ps1 -WhatIf
 .EXAMPLE
-    pwsh -NoProfile -File .\Install-ProfileValidationTools.ps1
+    pwsh -NoProfile -File .\Install-ProfileValidationToolset.ps1
 #>
 [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
 param()
 
 $ErrorActionPreference = 'Stop'
-$dependencies = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'Validation.Dependencies.psd1')
+$dependencies = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'ProfileValidationModuleVersions.psd1')
 
 foreach ($name in @('PSScriptAnalyzer', 'Pester')) {
     $version = [version] $dependencies[$name]

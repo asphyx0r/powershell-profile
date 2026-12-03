@@ -1,5 +1,5 @@
 param(
-    [string] $PsmuxInitPath = (Join-Path (Split-Path $PSScriptRoot -Parent) 'tools/Psmux-Init.ps1')
+    [string] $PsmuxInitPath = (Join-Path (Split-Path $PSScriptRoot -Parent) 'tools/Initialize-PsmuxWorkspace.ps1')
 )
 
 BeforeAll {

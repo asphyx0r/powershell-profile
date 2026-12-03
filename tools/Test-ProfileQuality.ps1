@@ -1,7 +1,7 @@
 #requires -Version 7.2.11
 <#
 .SYNOPSIS
-    Valide le profil, son installateur et Psmux-Init avec Parser, PSScriptAnalyzer et Pester.
+    Valide le profil, son installateur et le script d'initialisation PSMux avec Parser, PSScriptAnalyzer et Pester.
 .DESCRIPTION
     À exécuter dans un processus pwsh -NoProfile séparé. N'installe aucun module.
     Le profil local personnel n'est JAMAIS exécuté par cette suite : son analyse
@@ -20,7 +20,7 @@ param(
     [ValidateNotNullOrEmpty()]
     [string] $Path = (Join-Path (Split-Path -Parent $PSScriptRoot) 'Microsoft.PowerShell_profile.ps1'),
     [ValidateNotNullOrEmpty()]
-    [string] $PsmuxInitPath = (Join-Path $PSScriptRoot 'Psmux-Init.ps1'),
+    [string] $PsmuxInitPath = (Join-Path $PSScriptRoot 'Initialize-PsmuxWorkspace.ps1'),
     [switch] $IncludeLocal,
     [ValidateNotNullOrEmpty()]
     [string] $ReportDirectory = (Join-Path $PSScriptRoot 'reports')
@@ -30,12 +30,14 @@ $ErrorActionPreference = 'Stop'
 $resolvedProfile = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath
 if (-not (Test-Path -LiteralPath $resolvedProfile -PathType Leaf)) { throw "Profil introuvable : '$Path'." }
 $resolvedPsmuxInit = (Resolve-Path -LiteralPath $PsmuxInitPath -ErrorAction Stop).ProviderPath
-if (-not (Test-Path -LiteralPath $resolvedPsmuxInit -PathType Leaf)) { throw "psmux-init introuvable : '$PsmuxInitPath'." }
-$dependencies = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'Validation.Dependencies.psd1')
+if (-not (Test-Path -LiteralPath $resolvedPsmuxInit -PathType Leaf)) {
+    throw "Script d'initialisation PSMux introuvable : '$PsmuxInitPath'."
+}
+$dependencies = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'ProfileValidationModuleVersions.psd1')
 foreach ($name in @('PSScriptAnalyzer', 'Pester')) {
     $version = [version] $dependencies[$name]
     if (-not (Get-Module -ListAvailable -Name $name | Where-Object Version -EQ $version)) {
-        throw "$name $version est requis. Exécutez Install-ProfileValidationTools.ps1 explicitement."
+        throw "$name $version est requis. Exécutez Install-ProfileValidationToolset.ps1 explicitement."
     }
     Import-Module -Name $name -RequiredVersion $version -ErrorAction Stop
 }
@@ -46,7 +48,7 @@ $productionFiles = @(
     $resolvedProfile
     $resolvedPsmuxInit
     (Join-Path $PSScriptRoot 'Install-Profile.ps1')
-    (Join-Path $PSScriptRoot 'Install-ProfileValidationTools.ps1')
+    (Join-Path $PSScriptRoot 'Install-ProfileValidationToolset.ps1')
     (Join-Path $PSScriptRoot 'Test-ProfileQuality.ps1')
 )
 if ($IncludeLocal) {
@@ -54,15 +56,15 @@ if ($IncludeLocal) {
     if (Test-Path -LiteralPath $localPath -PathType Leaf) { $productionFiles += $localPath }
 }
 $testDirectory = Join-Path (Split-Path -Parent $PSScriptRoot) 'tests'
-$profileTestPath = Join-Path $testDirectory 'Profile.Tests.ps1'
-$psmuxInitTestPath = Join-Path $testDirectory 'PsmuxInit.Tests.ps1'
-$installerTestPath = Join-Path $testDirectory 'InstallProfile.Tests.ps1'
+$profileTestPath = Join-Path $testDirectory 'Test-Profile.Tests.ps1'
+$psmuxInitTestPath = Join-Path $testDirectory 'Test-PsmuxInitialization.Tests.ps1'
+$installerTestPath = Join-Path $testDirectory 'Test-ProfileInstallation.Tests.ps1'
 $syntaxFiles = @($productionFiles) + @(
     $profileTestPath
     $psmuxInitTestPath
     $installerTestPath
-    (Join-Path $PSScriptRoot 'PSScriptAnalyzerSettings.psd1')
-    (Join-Path $PSScriptRoot 'Validation.Dependencies.psd1')
+    (Join-Path $PSScriptRoot 'ProfileValidationAnalyzerSettings.psd1')
+    (Join-Path $PSScriptRoot 'ProfileValidationModuleVersions.psd1')
 )
 
 $syntaxDiagnostics = @(
@@ -89,7 +91,7 @@ if ($syntaxDiagnostics.Count -gt 0) {
 
 $analyzerDiagnostics = @(
     foreach ($file in $productionFiles) {
-        Invoke-ScriptAnalyzer -Path $file -Settings (Join-Path $PSScriptRoot 'PSScriptAnalyzerSettings.psd1') -ErrorAction Stop
+        Invoke-ScriptAnalyzer -Path $file -Settings (Join-Path $PSScriptRoot 'ProfileValidationAnalyzerSettings.psd1') -ErrorAction Stop
     }
 )
 ConvertTo-Json -InputObject @($analyzerDiagnostics | Select-Object ScriptName, ScriptPath, Line, Column, Severity, RuleName, Message) -Depth 5 |

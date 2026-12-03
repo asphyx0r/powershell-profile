@@ -38,7 +38,7 @@ Describe 'Déploiement isolé du profil' {
         $LASTEXITCODE | Should -Be 0 -Because ($result -join [Environment]::NewLine)
         $plan = $result -join [Environment]::NewLine
         $plan | Should -Match ([regex]::Escape((Join-Path $script:RepoRoot 'Microsoft.PowerShell_profile.ps1')))
-        $plan | Should -Match ([regex]::Escape((Join-Path $script:RepoRoot 'tools/Psmux-Init.ps1')))
+        $plan | Should -Match ([regex]::Escape((Join-Path $script:RepoRoot 'tools/Initialize-PsmuxWorkspace.ps1')))
         $script:Destination | Should -Not -Exist
         @(Get-ChildItem -LiteralPath $caseDirectory -Force).Count | Should -Be 0
     }
@@ -49,7 +49,7 @@ Describe 'Déploiement isolé du profil' {
 
         $LASTEXITCODE | Should -Be 0 -Because ($result -join [Environment]::NewLine)
         $profileHash = (Get-FileHash -LiteralPath (Join-Path $script:RepoRoot 'Microsoft.PowerShell_profile.ps1')).Hash
-        $companionHash = (Get-FileHash -LiteralPath (Join-Path $script:RepoRoot 'tools/Psmux-Init.ps1')).Hash
+        $companionHash = (Get-FileHash -LiteralPath (Join-Path $script:RepoRoot 'tools/Initialize-PsmuxWorkspace.ps1')).Hash
         (Get-FileHash -LiteralPath (Join-Path $script:Destination 'Microsoft.PowerShell_profile.ps1')).Hash |
             Should -Be $profileHash
         (Get-FileHash -LiteralPath (Join-Path $script:Destination 'Psmux-Init.ps1')).Hash | Should -Be $companionHash

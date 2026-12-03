@@ -633,7 +633,7 @@ try {
 
     $usesRepositoryProfile = Test-PathsEqual $sourcePath $repositoryProfilePath
     $psmuxSourcePath = if ($usesRepositoryProfile) {
-        Join-Path $PSScriptRoot 'Psmux-Init.ps1'
+        Join-Path $PSScriptRoot 'Initialize-PsmuxWorkspace.ps1'
     }
     else {
         Join-Path $sourceDirectory 'psmux-init.ps1'
