@@ -1,0 +1,1296 @@
+<#
+.SYNOPSIS
+    Profil utilisateur pour PowerShell 7.
+
+.DESCRIPTION
+    Template maintenable pour le profil « Current User, Current Host ».
+
+    Emplacement résolu par PowerShell :
+        $PROFILE.CurrentUserCurrentHost
+
+    Rechargement : . Import-PowerShellProfile (point initial obligatoire).
+    Automatisation : pwsh -NoProfile ; ne pas dépendre d'un profil utilisateur.
+    Qualité : scripts PSScriptAnalyzer/Pester séparés, jamais installés au démarrage.
+
+    Principes :
+    - garder le démarrage rapide ;
+    - isoler les personnalisations facultatives ;
+    - éviter les préférences globales susceptibles de casser des modules ;
+    - ne stocker aucun mot de passe, jeton ou secret dans ce fichier.
+#>
+
+# =============================================================================
+# 0. Garde d’exécution interactive
+# =============================================================================
+
+function Test-ProfileInteractiveSession {
+    <#
+    .SYNOPSIS
+        Détecte de manière conservatrice une console destinée à l'interaction.
+    .DESCRIPTION
+        Ce n'est pas une frontière de sécurité. Pour les automatisations, employer
+        pwsh -NoProfile. POWERSHELL_PROFILE_SKIP_INTERACTIVE=1 désactive explicitement
+        le profil interactif, y compris lors d'un chargement manuel.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param()
+
+    if ($env:POWERSHELL_PROFILE_SKIP_INTERACTIVE -eq '1' -or $Host.Name -ne 'ConsoleHost') {
+        return $false
+    }
+    if (-not [Environment]::UserInteractive) { return $false }
+    try {
+        if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { return $false }
+    }
+    catch { return $false }
+
+    $noExit = $false
+    foreach ($argument in @([Environment]::GetCommandLineArgs() | Select-Object -Skip 1)) {
+        $switchName = $argument.ToLowerInvariant()
+        if ($switchName.Length -ge 5 -and '-noninteractive'.StartsWith($switchName)) { return $false }
+        if ($switchName.Length -ge 4 -and '-noexit'.StartsWith($switchName)) { $noExit = $true }
+        if (-not $switchName.StartsWith('-') -and $switchName -match '\.ps1$') { return $noExit }
+        $startsPayload = (
+            $switchName.Length -ge 2 -and (
+                '-command'.StartsWith($switchName) -or '-file'.StartsWith($switchName) -or
+                '-encodedcommand'.StartsWith($switchName) -or '-commandwithargs'.StartsWith($switchName) -or
+                $switchName -in @('-ec', '-cwa')
+            )
+        )
+        if ($startsPayload) {
+            return $noExit
+        }
+    }
+    return $true
+}
+
+$__profileInteractive = Test-ProfileInteractiveSession
+if (-not $__profileInteractive) {
+    Remove-Item -Path Function:\Test-ProfileInteractiveSession -ErrorAction SilentlyContinue
+    Remove-Variable -Name __profileInteractive -ErrorAction SilentlyContinue
+    return
+}
+
+# Strict SemVer publication version.
+# A constant cannot be changed in the current PowerShell session; after a
+# version change, open a new PowerShell session.
+if (-not (Get-Variable -Name 'PowerShellProfileVersion' -Scope Local -ErrorAction SilentlyContinue)) {
+    New-Variable -Name 'PowerShellProfileVersion' -Value '1.0.1' `
+        -Option Constant -Scope Local
+}
+
+Write-Information -MessageData ('{0} v{1}' -f (Split-Path -Leaf $PSCommandPath), $PowerShellProfileVersion) `
+    -InformationAction Continue
+
+# =============================================================================
+# 1. Initialisation
+# =============================================================================
+
+$__profileLoadTimer = [System.Diagnostics.Stopwatch]::StartNew()
+
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    Write-Warning 'Ce profil est conçu pour PowerShell 7 ou une version ultérieure.'
+    Remove-Variable -Name __profileLoadTimer -ErrorAction SilentlyContinue
+    return
+}
+
+
+# Les outils natifs modernes, dont WinGet, émettent leur sortie en UTF-8. Les
+# trois réglages doivent rester cohérents pour éviter un décodage CP850 des
+# caractères accentués lorsqu'une commande native traverse PowerShell.
+function Initialize-ProfileEncoding {
+    <#
+    .SYNOPSIS
+        Harmonise l'encodage natif UTF-8 du terminal et de PowerShell.
+    #>
+    [System.Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidGlobalVars', '',
+        Justification = 'OutputEncoding est la seule préférence globale intentionnelle ; cohérence UTF-8 des commandes natives.')]
+    [CmdletBinding()]
+    param()
+
+    try {
+        $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+        [Console]::InputEncoding = $utf8NoBom
+        [Console]::OutputEncoding = $utf8NoBom
+        $global:OutputEncoding = $utf8NoBom
+    }
+    catch {
+        Write-Verbose "Impossible d'initialiser l'encodage UTF-8 du terminal : $_"
+    }
+    finally {
+        Remove-Variable -Name utf8NoBom -ErrorAction SilentlyContinue
+    }
+}
+Initialize-ProfileEncoding
+
+
+# Ne pas activer globalement Set-StrictMode ni définir
+# $ErrorActionPreference = 'Stop' dans un profil interactif :
+# ces réglages peuvent modifier le comportement de modules tiers.
+
+
+# =============================================================================
+# 2. Pré-Requis
+# =============================================================================
+
+# Ces fonctions sont volontairement exécutées à la demande. Les appeler
+# automatiquement au chargement du profil ralentirait chaque ouverture de shell
+# et pourrait déclencher une élévation de privilèges ou remplacer l'exécutable
+# PowerShell utilisé par la session courante.
+
+function Get-ProfileWinGetPath {
+    <#
+    .SYNOPSIS
+        Retourne le chemin de l'exécutable WinGet disponible.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+
+    $wingetCommand = Get-Command -Name 'winget.exe' -CommandType Application `
+        -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+
+    if ($null -ne $wingetCommand) {
+        return $wingetCommand.Source
+    }
+
+    if ($env:LOCALAPPDATA) {
+        $wingetAliasPath = Join-Path -Path $env:LOCALAPPDATA `
+            -ChildPath 'Microsoft\WindowsApps\winget.exe'
+
+        if (Test-Path -LiteralPath $wingetAliasPath -PathType Leaf) {
+            return $wingetAliasPath
+        }
+    }
+
+    return $null
+}
+
+
+function Invoke-ProfileWinGetCommand {
+    <#
+    .SYNOPSIS
+        Exécute WinGet en préservant chaque argument et retourne son code de sortie.
+    .DESCRIPTION
+        -WhatIf ne lance aucun processus. Un refus retourne $null, jamais un faux
+        code de succès. La sortie visible reste attachée au terminal ; le mode
+        silencieux draine stdout et stderr simultanément pour éviter un blocage.
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    [OutputType([int])]
+    param(
+        [Parameter(Mandatory)]
+        # Une chaîne vide est un argument natif valide, distinct d'une liste nulle.
+        [AllowEmptyString()]
+        [ValidateNotNull()]
+        [string[]] $ArgumentList,
+
+        [switch] $Quiet
+    )
+
+    if (-not $PSCmdlet.ShouldProcess('WinGet', ($ArgumentList -join ' '))) {
+        return $null
+    }
+
+    $wingetPath = Get-ProfileWinGetPath
+    if ([string]::IsNullOrWhiteSpace($wingetPath)) {
+        throw 'WinGet est introuvable. Exécutez Update-WinGetPrerequisite.'
+    }
+
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $wingetPath
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = [bool] $Quiet
+    $startInfo.RedirectStandardOutput = [bool] $Quiet
+    $startInfo.RedirectStandardError = [bool] $Quiet
+    $startInfo.WorkingDirectory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.Path
+    foreach ($argument in $ArgumentList) {
+        $startInfo.ArgumentList.Add($argument)
+    }
+
+    $process = [System.Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    try {
+        if (-not $process.Start()) {
+            throw "Impossible de démarrer '$wingetPath'."
+        }
+        if ($Quiet) {
+            $outputTask = $process.StandardOutput.ReadToEndAsync()
+            $errorTask = $process.StandardError.ReadToEndAsync()
+        }
+        $process.WaitForExit()
+        if ($Quiet) {
+            $null = $outputTask.GetAwaiter().GetResult()
+            $null = $errorTask.GetAwaiter().GetResult()
+        }
+        return [int] $process.ExitCode
+    }
+    finally {
+        $process.Dispose()
+    }
+}
+
+
+function Import-ProfileWinGetClientModule {
+    <#
+    .SYNOPSIS
+        Charge le module Microsoft.WinGet.Client requis par les contrôles.
+    #>
+    [CmdletBinding()]
+    param()
+
+    if (
+        $null -eq (
+            Get-Command -Name Get-WinGetPackage -ErrorAction SilentlyContinue
+        ) -or
+        $null -eq (
+            Get-Command -Name Find-WinGetPackage -ErrorAction SilentlyContinue
+        )
+    ) {
+        Import-Module -Name Microsoft.WinGet.Client -ErrorAction Stop
+    }
+}
+
+
+function Get-ProfileWinGetInstalledPackage {
+    <#
+    .SYNOPSIS
+        Retourne le package installé correspondant exactement à un identifiant.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string] $PackageId
+    )
+
+    Import-ProfileWinGetClientModule
+
+    return Get-WinGetPackage `
+        -Id $PackageId `
+        -Source 'winget' `
+        -MatchOption EqualsCaseInsensitive `
+        -ErrorAction Stop |
+        Where-Object Id -EQ $PackageId |
+        Select-Object -First 1
+}
+
+
+function Get-ProfileWinGetAvailableVersion {
+    <#
+    .SYNOPSIS
+        Retourne la dernière version publiée d'un package WinGet.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string] $PackageId
+    )
+
+    Import-ProfileWinGetClientModule
+
+    $package = Find-WinGetPackage `
+        -Id $PackageId `
+        -Source 'winget' `
+        -MatchOption EqualsCaseInsensitive `
+        -ErrorAction Stop |
+        Where-Object Id -EQ $PackageId |
+        Select-Object -First 1
+
+    if ($null -eq $package -or [string]::IsNullOrWhiteSpace($package.Version)) {
+        throw "Le package WinGet '$PackageId' est introuvable dans la source winget."
+    }
+
+    return [string] $package.Version
+}
+
+
+function Test-ProfileInsidePsmux {
+    <#
+    .SYNOPSIS
+        Indique si la session PowerShell courante est hébergée par psmux.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param()
+
+    if (
+        $env:PSMUX_ACTIVE -eq '1' -or
+        -not [string]::IsNullOrWhiteSpace($env:PSMUX_SESSION)
+    ) {
+        return $true
+    }
+
+    return (
+        -not [string]::IsNullOrWhiteSpace($env:TMUX) -and
+        $env:TMUX -match '(?i)psmux'
+    )
+}
+
+
+function Get-ProfilePsmuxPackageDirectory {
+    <#
+    .SYNOPSIS
+        Retourne les répertoires du package portable WinGet de psmux.
+    #>
+    [CmdletBinding()]
+    [OutputType([System.IO.DirectoryInfo])]
+    param()
+
+    if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        return
+    }
+
+    $packagesDirectory = Join-Path -Path $env:LOCALAPPDATA `
+        -ChildPath 'Microsoft\WinGet\Packages'
+
+    if (-not (Test-Path -LiteralPath $packagesDirectory -PathType Container)) {
+        return
+    }
+
+    Get-ChildItem `
+        -LiteralPath $packagesDirectory `
+        -Directory `
+        -Filter 'marlocarlo.psmux_*' `
+        -ErrorAction SilentlyContinue |
+        Sort-Object -Property LastWriteTimeUtc -Descending
+}
+
+
+function Get-ProfilePsmuxExecutablePath {
+    <#
+    .SYNOPSIS
+        Retourne le chemin réel de psmux.exe installé par WinGet.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+
+    foreach ($packageDirectory in @(Get-ProfilePsmuxPackageDirectory)) {
+        $candidate = Join-Path -Path $packageDirectory.FullName `
+            -ChildPath 'psmux.exe'
+
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return $candidate
+        }
+    }
+
+    $psmuxCommand = Get-Command -Name 'psmux.exe' -CommandType Application `
+        -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+
+    if ($null -ne $psmuxCommand) {
+        return $psmuxCommand.Source
+    }
+
+    return $null
+}
+
+
+function Get-ProfilePsmuxInstalledVersion {
+    <#
+    .SYNOPSIS
+        Lit la version du véritable exécutable psmux installé.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+
+    $psmuxPath = Get-ProfilePsmuxExecutablePath
+
+    if ([string]::IsNullOrWhiteSpace($psmuxPath)) {
+        return $null
+    }
+
+    if (
+        Get-Variable -Name PSNativeCommandUseErrorActionPreference `
+            -ErrorAction SilentlyContinue
+    ) {
+        $PSNativeCommandUseErrorActionPreference = $false
+    }
+
+    $versionOutput = (& $psmuxPath --version 2>$null | Out-String).Trim()
+
+    if ($LASTEXITCODE -ne 0) {
+        return $null
+    }
+
+    if (
+        $versionOutput -match
+        '(?<!\d)(?<Version>\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)(?!\d)'
+    ) {
+        return $Matches.Version
+    }
+
+    return $null
+}
+
+
+function Get-ProfilePsmuxProcess {
+    <#
+    .SYNOPSIS
+        Retourne uniquement les processus appartenant aux packages WinGet de psmux.
+    .DESCRIPTION
+        Aucun repli sur le seul nom du processus. Un chemin inaccessible bloque
+        la maintenance plutôt que d'autoriser un arrêt aveugle. Une installation
+        psmux extérieure à ces répertoires n'est jamais ciblée.
+    #>
+    [CmdletBinding()]
+    [OutputType([System.Diagnostics.Process])]
+    param()
+
+    $packageDirectories = @(
+        Get-ProfilePsmuxPackageDirectory | ForEach-Object {
+            [System.IO.Path]::GetFullPath($_.FullName).TrimEnd([char[]]@('\', '/')) +
+                [System.IO.Path]::DirectorySeparatorChar
+        }
+    )
+    if ($packageDirectories.Count -eq 0) { return }
+
+    foreach ($process in @(Get-Process -Name 'psmux', 'pmux', 'tmux' -ErrorAction SilentlyContinue)) {
+        try {
+            $processPath = $process.Path
+            if ([string]::IsNullOrWhiteSpace($processPath)) {
+                throw 'Chemin inaccessible.'
+            }
+            $fullProcessPath = [System.IO.Path]::GetFullPath($processPath)
+        }
+        catch {
+            throw (
+                "Impossible de vérifier le chemin du processus $($process.Id) " +
+                "($($process.ProcessName)). Aucun arrêt aveugle n'est autorisé. " +
+                'Fermez ou identifiez manuellement ce processus avant de réessayer.'
+            )
+        }
+
+        foreach ($packageDirectory in $packageDirectories) {
+            if ($fullProcessPath.StartsWith($packageDirectory, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $process
+                break
+            }
+        }
+    }
+}
+
+
+function Stop-ProfilePsmuxProcess {
+    <#
+    .SYNOPSIS
+        Arrête, après confirmation, les seuls processus du package WinGet de psmux.
+    .DESCRIPTION
+        Les shells et programmes des sessions ciblées peuvent être interrompus.
+        Aucun appel global à kill-server ; aucun nouveau processus n'est ajouté
+        silencieusement à la liste autorisée pendant l'arrêt.
+        Retourne $false en cas de simulation ou de refus ; $true si le package est libre.
+    .PARAMETER Force
+        Supprime la confirmation supplémentaire d'arrêt, sauf -Confirm explicite.
+        Ne contourne jamais -WhatIf, la vérification des chemins ni le refus d'un
+        arrêt depuis une session psmux.
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    [OutputType([bool])]
+    param([switch] $Force)
+
+    if (-not $WhatIfPreference -and (Test-ProfileInsidePsmux)) {
+        throw 'La session courante est exécutée dans psmux. Utilisez une fenêtre PowerShell extérieure à psmux.'
+    }
+
+    $targets = @(Get-ProfilePsmuxProcess)
+    if ($targets.Count -eq 0) { return $true }
+
+    # L'arrêt exige un consentement distinct de celui d'une mise à jour globale.
+    # La préférence est locale à cette fonction, jamais globale à la session.
+    if (-not $PSBoundParameters.ContainsKey('Confirm')) {
+        $ConfirmPreference = if ($Force) { 'None' } else { 'High' }
+    }
+    $description = ($targets | ForEach-Object { "$($_.ProcessName) (PID $($_.Id))" }) -join ', '
+    if (-not $PSCmdlet.ShouldProcess($description, 'Arrêter psmux et interrompre les shells/programmes de ces sessions')) {
+        return $false
+    }
+
+    foreach ($process in $targets) {
+        # L'objet Process conserve l'identité sélectionnée ; pas de recherche par nom.
+        if (-not $process.HasExited) {
+            Stop-Process -InputObject $process -Force -Confirm:$false -ErrorAction Stop
+            if (-not $process.HasExited) {
+                Wait-Process -InputObject $process -Timeout 10 -ErrorAction Stop
+            }
+        }
+    }
+
+    $remainingProcesses = @(Get-ProfilePsmuxProcess)
+    if ($remainingProcesses.Count -gt 0) {
+        throw (
+            'Des processus verrouillent encore le package psmux, ou de nouvelles ' +
+            'sessions ont été ouvertes. Elles ne seront pas arrêtées sans nouvelle autorisation.'
+        )
+    }
+    # Temps de libération des images exécutables du package portable sous Windows.
+    Start-Sleep -Milliseconds 1500
+    return $true
+}
+
+
+function Assert-ProfilePsmuxUpdateReady {
+    <#
+    .SYNOPSIS
+        Vérifie et, après autorisation, libère le package portable de psmux.
+    .DESCRIPTION
+        Retourne $false si l'opération est refusée ou simulée. Les appelants
+        doivent impérativement vérifier ce résultat avant de lancer WinGet.
+    #>
+    [System.Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseApprovedVerbs', '',
+        Justification = 'Nom public conservé pour compatibilité avec le profil existant.')]
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Medium')]
+    [OutputType([bool])]
+    param([switch] $Force)
+
+    if (-not $WhatIfPreference -and (Test-ProfileInsidePsmux)) {
+        throw 'La session courante est exécutée dans psmux. Utilisez une fenêtre PowerShell extérieure à psmux.'
+    }
+    if (-not $PSCmdlet.ShouldProcess('Package WinGet psmux', 'Vérifier et libérer les exécutables verrouillés')) {
+        return $false
+    }
+
+    # Ne pas transmettre -Confirm:$false : l'arrêt a son propre consentement.
+    return Stop-ProfilePsmuxProcess -Force:$Force -WhatIf:$WhatIfPreference
+}
+
+
+function Invoke-ProfilePsmuxPackageMaintenance {
+    <#
+    .SYNOPSIS
+        Installe ou met à jour psmux, avec réparation forcée uniquement sur demande.
+    .DESCRIPTION
+        Compare des versions sémantiques et contrôle le binaire après WinGet.
+        Refuse toute rétrogradation. Une incohérence entre le catalogue local
+        WinGet et le binaire nécessite -Repair. La version cible est explicite.
+        -WhatIf reste hors ligne et ne charge aucune dépendance WinGet.
+    .PARAMETER Force
+        Autorise l'arrêt des sessions sans confirmation supplémentaire. Ce n'est
+        pas le --force de WinGet et cela ne désactive jamais -WhatIf.
+    .PARAMETER Repair
+        Demande explicitement une réinstallation avec winget install --force.
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param([switch] $Force, [switch] $Repair)
+
+    $packageId = 'marlocarlo.psmux'
+    if ($WhatIfPreference) {
+        [void] $PSCmdlet.ShouldProcess($packageId,
+            'Évaluer puis installer/mettre à jour psmux ; réparation uniquement avec -Repair (simulation hors ligne)')
+        return
+    }
+    if (Test-ProfileInsidePsmux) {
+        throw 'La session courante est exécutée dans psmux. Utilisez une fenêtre PowerShell extérieure à psmux.'
+    }
+
+    $availableVersion = Get-ProfileWinGetAvailableVersion -PackageId $packageId
+    $installedVersion = Get-ProfilePsmuxInstalledVersion
+    try {
+        $targetVersion = [System.Management.Automation.SemanticVersion]::Parse(
+            $availableVersion.Trim().TrimStart([char[]]@('v', 'V'))
+        )
+        $actualVersion = if (-not [string]::IsNullOrWhiteSpace($installedVersion)) {
+            [System.Management.Automation.SemanticVersion]::Parse(
+                $installedVersion.Trim().TrimStart([char[]]@('v', 'V'))
+            )
+        }
+        else { $null }
+    }
+    catch {
+        throw "Une version psmux n'est pas interprétable (installée : '$installedVersion', disponible : '$availableVersion'). Aucune modification."
+    }
+
+    if ($null -ne $actualVersion -and $actualVersion -gt $targetVersion) {
+        throw "Rétrogradation de psmux refusée : $installedVersion est plus récente que $availableVersion."
+    }
+    if ($null -ne $actualVersion -and $actualVersion -eq $targetVersion -and -not $Repair) {
+        Write-Verbose "psmux est déjà à jour ($installedVersion)."
+        return
+    }
+
+    $installedPackage = Get-ProfileWinGetInstalledPackage -PackageId $packageId
+    $repairRequired = (
+        $null -ne $installedPackage -and
+        ($null -eq $actualVersion -or -not $installedPackage.IsUpdateAvailable)
+    )
+    if ($repairRequired -and -not $Repair) {
+        throw (
+            'État psmux incohérent ou mise à jour non proposée par WinGet. Aucune réparation forcée automatique. ' +
+            'Vérifiez notamment les versions et les épinglages, puis utilisez Update-PsmuxPrerequisite -Repair si approprié.'
+        )
+    }
+
+    $verb = if ($Repair -or $null -eq $installedPackage) { 'install' } else { 'upgrade' }
+    $action = if ($Repair) { 'Réinstaller explicitement avec --force' } elseif ($verb -eq 'install') { 'Installer' } else { 'Mettre à jour' }
+    if (-not $PSCmdlet.ShouldProcess("$packageId -> $availableVersion", $action)) { return }
+
+    if (-not (Assert-ProfilePsmuxUpdateReady -Force:$Force -Confirm:$false)) {
+        throw "Maintenance psmux annulée : l'arrêt des sessions n'a pas été autorisé."
+    }
+
+    $arguments = @(
+        $verb
+        '--id', $packageId
+        '--exact'
+        '--source', 'winget'
+        '--version', $availableVersion
+        '--silent'
+        '--accept-package-agreements'
+        '--accept-source-agreements'
+        '--disable-interactivity'
+    )
+    if ($Repair) { $arguments += '--force' }
+
+    $exitCode = Invoke-ProfileWinGetCommand -ArgumentList $arguments -Confirm:$false
+    if ($null -eq $exitCode) { throw 'Maintenance psmux annulée avant exécution de WinGet.' }
+
+    $currentVersion = Get-ProfilePsmuxInstalledVersion
+    $currentSemanticVersion = $null
+    if (-not [string]::IsNullOrWhiteSpace($currentVersion)) {
+        [void] [System.Management.Automation.SemanticVersion]::TryParse(
+            $currentVersion.Trim().TrimStart([char[]]@('v', 'V')), [ref] $currentSemanticVersion
+        )
+    }
+    if ($null -ne $currentSemanticVersion -and $currentSemanticVersion -eq $targetVersion) {
+        if ($exitCode -ne 0) {
+            Write-Warning "psmux est à la version attendue ($currentVersion), malgré le code WinGet $exitCode. Consultez les journaux WinGet."
+        }
+        Write-Verbose "Version réelle de psmux vérifiée : $currentVersion."
+        return
+    }
+
+    # APPINSTALLER_CLI_ERROR_PORTABLE_PACKAGE_IN_USE
+    if ($exitCode -eq -1978335150) {
+        throw 'WinGet signale un package psmux encore utilisé. Fermez les sessions restantes et réessayez depuis une fenêtre PowerShell extérieure à psmux.'
+    }
+    throw (
+        "WinGet a terminé (code $exitCode), mais psmux.exe n'est pas à la version attendue " +
+        "($availableVersion). Version réelle : '$currentVersion'. " +
+        'Vérifiez les journaux ; utilisez -Repair uniquement après examen.'
+    )
+}
+
+
+function Invoke-ProfileWinGetPackageMaintenance {
+    <#
+    .SYNOPSIS
+        Installe ou met à jour un prérequis WinGet après autorisation.
+    .DESCRIPTION
+        Les épinglages WinGet sont respectés : aucun --include-pinned implicite.
+        -Force et -Repair concernent uniquement psmux.
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('PowerShell', 'Fastfetch', 'Psmux')]
+        [string] $Name,
+        [switch] $Force,
+        [switch] $Repair
+    )
+
+    if ($Repair -and $Name -ne 'Psmux') { throw '-Repair est réservé à psmux.' }
+    if ($WhatIfPreference) {
+        [void] $PSCmdlet.ShouldProcess($Name, 'Installer ou mettre à jour le prérequis WinGet (simulation hors ligne)')
+        return
+    }
+    if ($Name -eq 'Psmux') {
+        Invoke-ProfilePsmuxPackageMaintenance -Force:$Force -Repair:$Repair
+        return
+    }
+
+    $packageId = if ($Name -eq 'PowerShell') { 'Microsoft.PowerShell' } else { 'Fastfetch-cli.Fastfetch' }
+    $installedPackage = Get-ProfileWinGetInstalledPackage -PackageId $packageId
+    if ($null -ne $installedPackage -and -not $installedPackage.IsUpdateAvailable) {
+        Write-Verbose "'$Name' n'a pas de mise à jour proposée ($($installedPackage.InstalledVersion))."
+        return
+    }
+    $verb = if ($null -eq $installedPackage) { 'install' } else { 'upgrade' }
+    if (-not $PSCmdlet.ShouldProcess($packageId, "$verb via WinGet")) { return }
+
+    $arguments = @(
+        $verb
+        '--id', $packageId
+        '--exact'
+        '--source', 'winget'
+        '--silent'
+        '--accept-package-agreements'
+        '--accept-source-agreements'
+        '--disable-interactivity'
+    )
+    if ($verb -eq 'upgrade') { $arguments += '--include-unknown' }
+
+    $exitCode = Invoke-ProfileWinGetCommand -ArgumentList $arguments -Confirm:$false
+    if ($null -eq $exitCode) { throw "Maintenance '$Name' annulée avant exécution de WinGet." }
+    # Codes WinGet : déjà installé, aucune mise à jour, version non plus récente.
+    $acceptedCodes = if ($verb -eq 'install') { @(0, -1978335135) } else { @(0, -1978335189, -1978335153) }
+    if ($exitCode -notin $acceptedCodes) {
+        throw "Échec de la maintenance '$Name' avec WinGet (code $exitCode)."
+    }
+}
+
+
+function Update-WinGetPrerequisite {
+    <#
+    .SYNOPSIS
+        Installe WinGet s'il est absent, sinon le met à jour.
+
+    .DESCRIPTION
+        Utilise le module officiel Microsoft.WinGet.Client et la commande
+        Repair-WinGetPackageManager pour installer ou réparer la dernière
+        version stable disponible de WinGet.
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param()
+
+    if ($WhatIfPreference) {
+        [void] $PSCmdlet.ShouldProcess('WinGet et Microsoft.WinGet.Client',
+            'Installer/mettre à jour le client puis réparer WinGet vers la version stable (simulation hors ligne)')
+        return
+    }
+    if (-not $IsWindows) {
+        throw 'WinGet ne peut être installé que sous Windows.'
+    }
+
+    if (-not $PSCmdlet.ShouldProcess('WinGet et Microsoft.WinGet.Client',
+        'Installer le client si nécessaire puis installer/réparer la dernière version stable de WinGet')) {
+        return
+    }
+
+    $previousWingetPath = Get-ProfileWinGetPath
+    $previousVersion = $null
+    $PSNativeCommandUseErrorActionPreference = $false
+
+    if (-not [string]::IsNullOrWhiteSpace($previousWingetPath)) {
+        $previousVersion = & $previousWingetPath --version 2>$null |
+            Select-Object -First 1
+    }
+
+    $winGetClientModule = Get-Module -ListAvailable `
+        -Name Microsoft.WinGet.Client |
+        Sort-Object -Property Version -Descending |
+        Select-Object -First 1
+
+    if ($null -ne $winGetClientModule) {
+        Import-Module -Name Microsoft.WinGet.Client -Force -ErrorAction Stop
+    }
+
+    $repairCommand = Get-Command -Name Repair-WinGetPackageManager `
+        -ErrorAction SilentlyContinue
+
+    $requiresCurrentModule = (
+        $null -eq $repairCommand -or
+        -not $repairCommand.Parameters.ContainsKey('Force') -or
+        -not $repairCommand.Parameters.ContainsKey('Latest')
+    )
+
+    if ($requiresCurrentModule) {
+        $nugetProvider = Get-PackageProvider -Name NuGet -ListAvailable `
+            -ErrorAction SilentlyContinue |
+            Sort-Object -Property Version -Descending |
+            Select-Object -First 1
+
+        if ($null -eq $nugetProvider) {
+            $null = Install-PackageProvider -Name NuGet -Scope CurrentUser `
+                -Force -Confirm:$false -ErrorAction Stop
+        }
+
+        Install-Module -Name Microsoft.WinGet.Client `
+            -Repository PSGallery `
+            -Scope CurrentUser `
+            -Force `
+            -Confirm:$false `
+            -ErrorAction Stop
+
+        Import-Module -Name Microsoft.WinGet.Client -Force -ErrorAction Stop
+
+        $repairCommand = Get-Command -Name Repair-WinGetPackageManager `
+            -ErrorAction Stop
+    }
+
+    $null = & $repairCommand -Force -Latest -ErrorAction Stop
+
+    $currentWingetPath = Get-ProfileWinGetPath
+
+    if ([string]::IsNullOrWhiteSpace($currentWingetPath)) {
+        throw (
+            'WinGet a été installé ou réparé, mais winget.exe reste ' +
+            'introuvable dans la session courante.'
+        )
+    }
+
+    $currentVersion = & $currentWingetPath --version 2>$null |
+        Select-Object -First 1
+
+    if ($null -eq $previousVersion) {
+        Write-Verbose "WinGet a été installé ($currentVersion)."
+    }
+    elseif ($previousVersion -ne $currentVersion) {
+        Write-Verbose (
+            "WinGet a été mis à jour : $previousVersion -> $currentVersion."
+        )
+    }
+    else {
+        Write-Verbose "WinGet est déjà à jour ($currentVersion)."
+    }
+}
+
+
+function Update-PowerShellPrerequisite {
+    <#
+    .SYNOPSIS
+        Installe ou met à jour WinGet puis PowerShell 7, après autorisation.
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param()
+
+    if ($PSCmdlet.ShouldProcess('WinGet et PowerShell 7', 'Installer ou mettre à jour les prérequis')) {
+        Update-WinGetPrerequisite -Confirm:$false
+        Invoke-ProfileWinGetPackageMaintenance -Name 'PowerShell' -Confirm:$false
+    }
+}
+
+
+function Update-FastfetchPrerequisite {
+    <#
+    .SYNOPSIS
+        Installe ou met à jour WinGet puis fastfetch, après autorisation.
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param()
+
+    if ($PSCmdlet.ShouldProcess('WinGet et fastfetch', 'Installer ou mettre à jour les prérequis')) {
+        Update-WinGetPrerequisite -Confirm:$false
+        Invoke-ProfileWinGetPackageMaintenance -Name 'Fastfetch' -Confirm:$false
+    }
+}
+
+
+function Update-PsmuxPrerequisite {
+    <#
+    .SYNOPSIS
+        Installe ou met à jour WinGet puis psmux.
+    .PARAMETER Force
+        Supprime la confirmation supplémentaire d'arrêt des sessions psmux.
+        Ne contourne ni -WhatIf, ni le consentement à la maintenance.
+    .PARAMETER Repair
+        Demande explicitement une réinstallation de psmux avec --force.
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param([switch] $Force, [switch] $Repair)
+
+    if (-not $WhatIfPreference -and (Test-ProfileInsidePsmux)) {
+        throw 'La session courante est exécutée dans psmux. Utilisez une fenêtre PowerShell extérieure à psmux.'
+    }
+    if ($PSCmdlet.ShouldProcess('WinGet et psmux',
+        'Installer/mettre à jour ; -Repair autorise une réinstallation, -Force autorise la fermeture des sessions')) {
+        Update-WinGetPrerequisite -Confirm:$false
+        Invoke-ProfilePsmuxPackageMaintenance -Force:$Force -Repair:$Repair -Confirm:$false
+    }
+}
+
+
+function Update-PowerShellPrerequisites {
+    <#
+    .SYNOPSIS
+        Installe ou met à jour WinGet, PowerShell 7, fastfetch et psmux à la demande.
+    .DESCRIPTION
+        -WhatIf n'effectue aucun accès réseau ni changement. Les mises à jour
+        réelles ne sont pas transactionnelles : un échec tardif n'annule pas les
+        prérequis précédents. Exécuter depuis une fenêtre extérieure à psmux.
+    .PARAMETER Force
+        Supprime la confirmation supplémentaire d'arrêt des sessions psmux.
+    .PARAMETER Repair
+        Réinstalle explicitement psmux ; n'affecte pas les autres packages.
+    #>
+    [System.Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '',
+        Justification = 'Nom public historique conservé pour éviter une rupture des appels existants ; agrège plusieurs prérequis.')]
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param([switch] $Force, [switch] $Repair)
+
+    if (-not $WhatIfPreference -and (Test-ProfileInsidePsmux)) {
+        throw 'La session courante est exécutée dans psmux. Utilisez une fenêtre PowerShell extérieure à psmux.'
+    }
+    if ($PSCmdlet.ShouldProcess('WinGet, PowerShell 7, fastfetch et psmux',
+        'Installer/mettre à jour ; -Repair autorise une réinstallation psmux, -Force autorise la fermeture des sessions')) {
+        Update-WinGetPrerequisite -Confirm:$false
+        Invoke-ProfileWinGetPackageMaintenance -Name 'PowerShell' -Confirm:$false
+        Invoke-ProfileWinGetPackageMaintenance -Name 'Fastfetch' -Confirm:$false
+        Invoke-ProfileWinGetPackageMaintenance -Name 'Psmux' -Force:$Force -Repair:$Repair -Confirm:$false
+    }
+}
+
+
+# =============================================================================
+# 3. Éditeur par défaut
+# =============================================================================
+
+$defaultEditor = $null
+if ([string]::IsNullOrWhiteSpace($env:EDITOR)) {
+    $codeCommand = Get-Command -Name 'code' -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($null -ne $codeCommand) { $defaultEditor = 'code --wait' }
+    elseif ($IsWindows) { $defaultEditor = 'notepad.exe' }
+    if ($defaultEditor) { $env:EDITOR = $defaultEditor }
+}
+if ([string]::IsNullOrWhiteSpace($env:VISUAL) -and -not [string]::IsNullOrWhiteSpace($env:EDITOR)) {
+    $env:VISUAL = $env:EDITOR
+}
+# Ne retirer que les variables réellement créées : une absence n'est pas une erreur.
+Get-Variable -Scope Local |
+    Where-Object { $_.Name -in @('codeCommand', 'defaultEditor') } |
+    Remove-Variable -Scope Local
+
+
+# =============================================================================
+# 4. Couleurs des fichiers affichés par Get-ChildItem
+# =============================================================================
+
+if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) {
+    $markdownColor = $PSStyle.Foreground.BrightYellow
+
+    $PSStyle.FileInfo.Extension['.md']       = $markdownColor
+    $PSStyle.FileInfo.Extension['.markdown'] = $markdownColor
+    $PSStyle.FileInfo.Extension['.mdx']      = $markdownColor
+
+    $PSStyle.FileInfo.Extension['.yaml']     = $PSStyle.Foreground.Yellow
+    $PSStyle.FileInfo.Extension['.yml']      = $PSStyle.Foreground.Yellow
+    $PSStyle.FileInfo.Extension['.json']     = $PSStyle.Foreground.Yellow
+    $PSStyle.FileInfo.Extension['.toml']     = $PSStyle.Foreground.Yellow
+
+    $PSStyle.FileInfo.Extension['.csv']      = $PSStyle.Foreground.Cyan
+    $PSStyle.FileInfo.Extension['.tsv']      = $PSStyle.Foreground.Cyan
+
+    $PSStyle.FileInfo.Extension['.sh']       = $PSStyle.Foreground.BrightBlue
+    $PSStyle.FileInfo.Extension['.bat']      = $PSStyle.Foreground.BrightBlue
+
+
+    Remove-Variable -Name markdownColor -ErrorAction SilentlyContinue
+}
+
+
+# =============================================================================
+# 5. PSReadLine
+# =============================================================================
+
+if ($__profileInteractive) {
+    $psReadLineModule = Get-Module -Name PSReadLine | Select-Object -First 1
+    $psReadLineAlreadyLoaded = ($null -ne $psReadLineModule)
+    if (-not $psReadLineAlreadyLoaded) {
+        $psReadLineModule = Get-Module -ListAvailable -Name PSReadLine |
+            Sort-Object -Property Version -Descending |
+            Select-Object -First 1
+    }
+
+    if ($null -ne $psReadLineModule) {
+        try {
+            if (-not $psReadLineAlreadyLoaded) {
+                Import-Module -Name $psReadLineModule.Path -ErrorAction Stop
+            }
+
+            $setOptionCommand = Get-Command -Name Set-PSReadLineOption -ErrorAction Stop
+            $psReadLineOptions = @{
+                EditMode                      = 'Windows'
+                HistoryNoDuplicates           = $true
+                HistorySearchCursorMovesToEnd = $true
+                BellStyle                     = 'None'
+            }
+
+            $supportsVirtualTerminal = (
+                ($Host.UI.PSObject.Properties.Name -contains 'SupportsVirtualTerminal') -and
+                $Host.UI.SupportsVirtualTerminal
+            )
+
+            # psmux conserve sa politique de prédiction. Le réglage allow-predictions
+            # se gère dans sa configuration, pas dans ce profil.
+            $configurePredictions = $supportsVirtualTerminal -and -not (Test-ProfileInsidePsmux)
+            if (
+                $configurePredictions -and
+                $setOptionCommand.Parameters.ContainsKey('PredictionSource')
+            ) {
+                $psReadLineOptions.PredictionSource = 'History'
+            }
+
+            if (
+                $configurePredictions -and
+                $setOptionCommand.Parameters.ContainsKey('PredictionViewStyle')
+            ) {
+                $psReadLineOptions.PredictionViewStyle = 'InlineView'
+            }
+
+            Set-PSReadLineOption @psReadLineOptions
+
+            Set-PSReadLineKeyHandler -Key UpArrow -Function HistorySearchBackward
+            Set-PSReadLineKeyHandler -Key DownArrow -Function HistorySearchForward
+
+            # Variante facultative :
+            # Set-PSReadLineKeyHandler -Key Tab -Function MenuComplete
+        }
+        catch {
+            Write-Warning "Configuration de PSReadLine ignorée : $($_.Exception.Message)"
+        }
+    }
+
+    # Certains temporaires n'existent pas si le module est absent ou l'import échoue.
+    Get-Variable -Scope Local |
+        Where-Object { $_.Name -in @(
+            'psReadLineModule', 'psReadLineAlreadyLoaded', 'configurePredictions',
+            'setOptionCommand', 'psReadLineOptions', 'supportsVirtualTerminal'
+        ) } |
+        Remove-Variable -Scope Local
+}
+
+
+# =============================================================================
+# 6. Fonctions utilitaires du profil
+# =============================================================================
+
+function Open-PowerShellProfile {
+    <#
+    .SYNOPSIS
+        Ouvre le profil PowerShell courant dans l'éditeur disponible.
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Medium')]
+    param()
+
+    $profilePath = $PROFILE.CurrentUserCurrentHost
+    if (-not $PSCmdlet.ShouldProcess($profilePath, 'Créer si absent puis ouvrir dans l''éditeur')) { return }
+
+    if (-not (Test-Path -LiteralPath $profilePath -PathType Leaf)) {
+        $null = New-Item -ItemType File -Path $profilePath -Force -Confirm:$false -ErrorAction Stop
+    }
+
+    $editorCommand = Get-Command -Name 'code' -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+
+    if ($null -ne $editorCommand) {
+        & $editorCommand.Source --wait $profilePath
+        return
+    }
+
+    $notepadCommand = Get-Command -Name 'notepad.exe' -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+
+    if ($null -ne $notepadCommand) {
+        & $notepadCommand.Source $profilePath
+        return
+    }
+
+    throw "Aucun éditeur compatible n'a été trouvé pour ouvrir '$profilePath'."
+}
+
+
+function Import-PowerShellProfile {
+    <#
+    .SYNOPSIS
+        Recharge le profil dans la portée appelante, avec dot-sourcing explicite.
+    .EXAMPLE
+        . Import-PowerShellProfile
+    .EXAMPLE
+        . $PROFILE.CurrentUserCurrentHost
+    .DESCRIPTION
+        Le point initial est obligatoire. Un appel ordinaire créerait des
+        fonctions temporaires dans la portée de cette fonction. La syntaxe du
+        principal et de son local éventuel est vérifiée avant toute exécution.
+        Une nouvelle session reste nécessaire pour supprimer d'anciennes
+        définitions retirées du fichier ou décharger proprement des modules.
+    #>
+    [CmdletBinding()]
+    param(
+        [ValidateNotNullOrEmpty()]
+        [string] $Path = $PROFILE.CurrentUserCurrentHost
+    )
+
+    if ($MyInvocation.InvocationName -ne '.') {
+        throw 'Rechargement refusé sans dot-sourcing. Exécutez : . Import-PowerShellProfile (point suivi d''une espace).'
+    }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Le profil '$Path' n'existe pas."
+    }
+    if (-not (Test-PowerShellProfile -Path $Path -IncludeLocal -ErrorAction Stop)) {
+        throw 'Rechargement annulé : syntaxe invalide dans le profil principal ou local.'
+    }
+
+    . $Path
+}
+
+
+function Test-PowerShellProfile {
+    <#
+    .SYNOPSIS
+        Vérifie la syntaxe du profil et, sur demande, du fichier local sans les exécuter.
+    .DESCRIPTION
+        Ce contrôle n'est ni un audit de dépendances ni un test fonctionnel.
+        Utiliser Test-ProfileQuality.ps1 du kit fourni pour PSScriptAnalyzer/Pester.
+    .PARAMETER IncludeLocal
+        Inclut Microsoft.PowerShell_profile.local.ps1 s'il existe à côté du profil.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [ValidateNotNullOrEmpty()]
+        [string] $Path = $PROFILE.CurrentUserCurrentHost,
+        [switch] $IncludeLocal
+    )
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        Write-Error "Le fichier '$Path' n'existe pas."
+        return $false
+    }
+
+    $files = @((Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath)
+    if ($IncludeLocal) {
+        $localPath = Join-Path -Path (Split-Path -Path $files[0] -Parent) `
+            -ChildPath 'Microsoft.PowerShell_profile.local.ps1'
+        if ((Test-Path -LiteralPath $localPath -PathType Leaf) -and $localPath -ne $files[0]) {
+            $files += $localPath
+        }
+    }
+
+    $valid = $true
+    foreach ($file in $files) {
+        $tokens = $null
+        $parseErrors = $null
+        [void] [System.Management.Automation.Language.Parser]::ParseFile(
+            $file, [ref] $tokens, [ref] $parseErrors
+        )
+        foreach ($parseError in $parseErrors) {
+            $valid = $false
+            Write-Error ('{0}:{1}:{2}: {3}' -f $file,
+                $parseError.Extent.StartLineNumber, $parseError.Extent.StartColumnNumber, $parseError.Message)
+        }
+    }
+    return $valid
+}
+
+
+# =============================================================================
+# 7. Modules facultatifs
+# =============================================================================
+
+$profileModules = @(
+    'posh-git'
+
+    # Facultatif : activer seulement si la navigation 'z' est utile.
+    # Doit rester après posh-git car ZLocation modifie le prompt.
+    # 'ZLocation'
+
+    # Attention : Terminal-Icons peut modifier le rendu et les couleurs de
+    # Get-ChildItem, y compris celles définies via $PSStyle.FileInfo.
+    # 'Terminal-Icons'
+)
+
+if ($__profileInteractive) {
+    foreach ($moduleName in $profileModules) {
+        if (Get-Module -Name $moduleName) { continue }
+        if (Get-Module -ListAvailable -Name $moduleName) {
+            try {
+                Import-Module -Name $moduleName -ErrorAction Stop
+            }
+            catch {
+                Write-Warning (
+                    "Impossible de charger le module '$moduleName' : " +
+                    $_.Exception.Message
+                )
+            }
+        }
+    }
+}
+
+# moduleName n'est créé que si la boucle interactive a été parcourue.
+Get-Variable -Scope Local |
+    Where-Object { $_.Name -in @('profileModules', 'moduleName') } |
+    Remove-Variable -Scope Local
+
+
+# =============================================================================
+# 8. Sessions psmux
+# =============================================================================
+
+function Start-PsmuxWorkspace {
+    <#
+    .SYNOPSIS
+        Initialise le workspace psmux et rejoint la session principale.
+    .DESCRIPTION
+        Exécute Psmux-Init.ps1 à côté du profil avec les réglages de $PsmuxWorkspace.
+        Sans réglages ou en cas d'échec, la console PowerShell reste disponible.
+    #>
+    [System.Diagnostics.CodeAnalysis.SuppressMessageAttribute(
+        'PSUseShouldProcessForStateChangingFunctions',
+        '',
+        Justification = 'Initialisation interactive interne protégée par le garde du profil.'
+    )]
+    [CmdletBinding()]
+    param()
+
+    if ($env:TMUX -or (Test-ProfileInsidePsmux) -or $PsmuxWorkspace -isnot [hashtable] -or
+        $PsmuxWorkspace.Count -eq 0) {
+        return
+    }
+
+    $psmuxInit = Join-Path -Path $PSScriptRoot -ChildPath 'Psmux-Init.ps1'
+
+    if (
+        (Get-Command -Name psmux -ErrorAction SilentlyContinue) -and
+        (Test-Path -LiteralPath $psmuxInit -PathType Leaf)
+    ) {
+        try {
+            & $psmuxInit -Workspace $PsmuxWorkspace -ErrorAction Stop
+        }
+        catch {
+            Write-Warning "Impossible de démarrer psmux : $($_.Exception.Message)"
+        }
+    }
+}
+
+
+# =============================================================================
+# 9. Configuration locale facultative
+# =============================================================================
+
+# Ce fichier permet de séparer les réglages propres à une machine du profil
+# principal. Il peut être exclu d'un dépôt Git.
+$PsmuxWorkspace = $null
+$localProfilePath = Join-Path -Path $PSScriptRoot -ChildPath 'Microsoft.PowerShell_profile.local.ps1'
+
+if (Test-Path -LiteralPath $localProfilePath -PathType Leaf) {
+    try {
+        . $localProfilePath
+    }
+    catch {
+        Write-Warning (
+            "Impossible de charger le profil local '$localProfilePath' : " +
+            $_.Exception.Message
+        )
+    }
+}
+
+Remove-Variable -Name localProfilePath -ErrorAction SilentlyContinue
+
+
+# =============================================================================
+# 10. Diagnostic du temps de chargement
+# =============================================================================
+
+# Mesure uniquement ce fichier (local compris), pas le démarrage complet du terminal.
+$__profileLoadTimer.Stop()
+
+if ($env:POWERSHELL_PROFILE_DEBUG -eq '1') {
+    Write-Information -MessageData (
+        'Profil PowerShell chargé en {0:N0} ms.' -f
+        $__profileLoadTimer.Elapsed.TotalMilliseconds
+    ) -InformationAction Continue
+}
+
+# Démarrer automatiquement le workspace psmux uniquement depuis
+# un shell interactif extérieur à psmux.
+if ($__profileInteractive -and -not $env:TMUX) {
+    Start-PsmuxWorkspace
+}
+
+Remove-Variable -Name __profileLoadTimer, __profileInteractive -ErrorAction SilentlyContinue
