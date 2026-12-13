@@ -428,6 +428,7 @@ Describe 'Chargement isolé et non-régression' {
                         CodexCommandPresent = (Test-Path -LiteralPath Function:\psmux-codex)
                         ProfileVersionPresent = ($null -ne $ExecutionContext.SessionState.PSVariable.Get('PowerShellProfileVersion'))
                         GuardFunctionPresent = (Test-Path -LiteralPath Function:\Test-ProfileInteractiveSession)
+                        ShellAdminCommandPresent = (Test-Path -LiteralPath Function:\Get-ShellAdminStatus)
                         TimerRemoved = ($null -eq $ExecutionContext.SessionState.PSVariable.Get('__profileLoadTimer'))
                         ProfileErrorDetails = $profileErrorDetails
                     }
@@ -457,6 +458,7 @@ Describe 'Chargement isolé et non-régression' {
             $result[0].CodexCommandPresent | Should -BeFalse
             $result[0].ProfileVersionPresent | Should -BeFalse
             $result[0].GuardFunctionPresent | Should -BeFalse
+            $result[0].ShellAdminCommandPresent | Should -BeFalse
             $result[0].TimerRemoved | Should -BeTrue
         }
         finally { $shell.Dispose() }
@@ -625,6 +627,32 @@ Describe 'Affichage de la version du profil' {
         }
     }
 
+    It 'affiche immédiatement les valeurs <AccountText>/<ElevationText> sous la version' -Skip:(-not $IsWindows) -ForEach @(
+        @{ AccountAdmin = $false; IsShellElevated = $false; AccountText = 'false'; ElevationText = 'false' }
+        @{ AccountAdmin = $true; IsShellElevated = $false; AccountText = 'true'; ElevationText = 'false' }
+        @{ AccountAdmin = $true; IsShellElevated = $true; AccountText = 'true'; ElevationText = 'true' }
+    ) {
+        Mock Get-ShellAdminStatus {
+            [pscustomobject]@{ AccountAdmin = $AccountAdmin; IsShellElevated = $IsShellElevated }
+        }
+        $statements = $script:ProfileAst.EndBlock.Statements
+        $versionIndex = $statements.IndexOf($script:VersionDisplayCommand.Parent)
+        $versionIndex | Should -BeGreaterOrEqual 0
+        $bannerProbe = Join-Path $TestDrive 'profile-banner.ps1'
+        Set-Content -LiteralPath $bannerProbe -Value @(
+            '$PowerShellProfileVersion = ''1.0.1'''
+            $statements[$versionIndex].Extent.Text
+            $statements[$versionIndex + 1].Extent.Text
+        )
+
+        $banner = @(& $bannerProbe 6>&1)
+
+        $banner.Count | Should -Be 3
+        $banner[0].MessageData | Should -BeExactly 'profile-banner.ps1 v1.0.1'
+        $banner[1].MessageData | Should -BeExactly "AccountAdmin: $AccountText"
+        $banner[2].MessageData | Should -BeExactly "IsShellElevated: $ElevationText"
+    }
+
     It 'conserve une version de publication SemVer stricte' {
         $script:ProfileSource | Should -Match "PowerShellProfileVersion'\s+-Value\s+'\d+\.\d+\.\d+'"
     }
@@ -637,5 +665,17 @@ Describe 'Affichage de la version du profil' {
         })
         $debugBlocks.Count | Should -Be 1
         $debugBlocks[0].Extent.Text | Should -Not -Match '\$PowerShellProfileVersion\b'
+    }
+}
+
+Describe 'Statut administrateur du shell' -Skip:(-not $IsWindows) {
+    It 'renvoie deux booléens et peut être invoqué plusieurs fois' {
+        $firstStatus = Get-ShellAdminStatus -ErrorAction Stop
+        $secondStatus = Get-ShellAdminStatus -ErrorAction Stop
+
+        $firstStatus.AccountAdmin | Should -BeOfType ([bool])
+        $firstStatus.IsShellElevated | Should -BeOfType ([bool])
+        $secondStatus.AccountAdmin | Should -Be $firstStatus.AccountAdmin
+        $secondStatus.IsShellElevated | Should -Be $firstStatus.IsShellElevated
     }
 }

@@ -80,9 +80,6 @@ if (-not (Get-Variable -Name 'PowerShellProfileVersion' -Scope Local -ErrorActio
         -Option Constant -Scope Local
 }
 
-Write-Information -MessageData ('{0} v{1}' -f (Split-Path -Leaf $PSCommandPath), $PowerShellProfileVersion) `
-    -InformationAction Continue
-
 # =============================================================================
 # 1. Initialisation
 # =============================================================================
@@ -1049,6 +1046,107 @@ if ($__profileInteractive) {
 # =============================================================================
 # 6. Fonctions utilitaires du profil
 # =============================================================================
+
+function Get-ShellAdminStatus {
+    <#
+    .SYNOPSIS
+        Indique si le compte Windows est administrateur et si le shell est élevé.
+    .DESCRIPTION
+        AccountAdmin reste vrai pour un compte administrateur dont le jeton est
+        filtré par l'UAC. IsShellElevated décrit le jeton du processus PowerShell.
+    .OUTPUTS
+        PowerShellProfile.ShellAdminStatus avec deux propriétés booléennes.
+    #>
+    [CmdletBinding()]
+    [OutputType('PowerShellProfile.ShellAdminStatus')]
+    param()
+
+    if (-not $IsWindows) {
+        throw [PlatformNotSupportedException]::new('Get-ShellAdminStatus est disponible uniquement sous Windows.')
+    }
+
+    if (-not ('PowerShellProfile.ShellAdminStatus' -as [type])) {
+        Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Claims;
+using System.Security.Principal;
+using Microsoft.Win32.SafeHandles;
+
+namespace PowerShellProfile
+{
+    public sealed class ShellAdminStatus
+    {
+        public bool AccountAdmin { get; }
+        public bool IsShellElevated { get; }
+
+        private ShellAdminStatus(bool accountAdmin, bool isShellElevated)
+        {
+            AccountAdmin = accountAdmin;
+            IsShellElevated = isShellElevated;
+        }
+
+        public static ShellAdminStatus GetCurrent()
+        {
+            const uint TokenQuery = 0x0008;
+            const int TokenElevation = 20;
+
+            if (!OpenProcessToken(GetCurrentProcess(), TokenQuery, out SafeAccessTokenHandle token))
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+
+            using (token)
+            using (var identity = new WindowsIdentity(token.DangerousGetHandle()))
+            {
+                if (!GetTokenInformation(token, TokenElevation, out uint elevation, sizeof(uint), out _))
+                {
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                }
+
+                string adminSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null).Value;
+                bool accountAdmin = identity.HasClaim(ClaimTypes.GroupSid, adminSid)
+                    || identity.HasClaim(ClaimTypes.DenyOnlySid, adminSid);
+                return new ShellAdminStatus(accountAdmin, elevation != 0);
+            }
+        }
+
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern bool OpenProcessToken(IntPtr process, uint access, out SafeAccessTokenHandle token);
+
+        [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern bool GetTokenInformation(
+            SafeAccessTokenHandle token, int informationClass, out uint elevation, uint length, out uint returnedLength);
+    }
+}
+'@
+    }
+
+    [PowerShellProfile.ShellAdminStatus]::GetCurrent()
+}
+
+Write-Information -MessageData ('{0} v{1}' -f (Split-Path -Leaf $PSCommandPath), $PowerShellProfileVersion) `
+    -InformationAction Continue
+
+if ($IsWindows) {
+    & {
+        try {
+            $shellAdminStatus = Get-ShellAdminStatus -ErrorAction Stop
+            $accountAdmin = $shellAdminStatus.AccountAdmin.ToString().ToLowerInvariant()
+            $isShellElevated = $shellAdminStatus.IsShellElevated.ToString().ToLowerInvariant()
+            Write-Information -MessageData "AccountAdmin: $accountAdmin" -InformationAction Continue
+            Write-Information -MessageData "IsShellElevated: $isShellElevated" -InformationAction Continue
+        }
+        catch {
+            $statusError = $_
+            Write-Warning "Statut administrateur du shell indisponible : $($statusError.Exception.Message)"
+        }
+    }
+}
 
 function Open-PowerShellProfile {
     <#
