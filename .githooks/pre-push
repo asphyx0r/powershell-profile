@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Git supplies the destination ref even for pushes from a detached HEAD or raw SHA.
+while read -r local_ref revision remote_ref _; do
+	[[ "${remote_ref}" == refs/heads/* && "${local_ref}" != '(delete)' && ! "${revision}" =~ ^0+$ ]] || continue
+	(
+		snapshot=$(mktemp -d)
+		trap 'rm -rf -- "${snapshot}"' EXIT
+		printf 'Testing %s at %s\n' "${remote_ref}" "${revision}"
+		mkdir -- "${snapshot}/tree"
+		# A private index includes files marked export-ignore in the revision.
+		export GIT_INDEX_FILE="${snapshot}/index"
+		git -c core.sparseCheckout=false read-tree "${revision}"
+		git --work-tree="${snapshot}/tree" checkout-index --all --prefix="${snapshot}/tree/"
+		environment=$(git rev-parse --local-env-vars)
+		while IFS= read -r variable; do unset "${variable}"; done <<<"${environment}"
+		cd -- "${snapshot}/tree"
+		pwsh -NoProfile -NonInteractive -File .githooks/Test-PushRevision.ps1 </dev/null
+	)
+done

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+snapshot=$(mktemp -d)
+trap 'rm -rf -- "${snapshot}"' EXIT
+
+main() {
+	local file
+	local scripts=(':(icase)*.ps1' ':(icase)*.psm1' ':(icase)*.psd1')
+	git -c core.whitespace=trailing-space,tab-in-indent diff --cached --check -- "${scripts[@]}"
+	git diff --cached --name-only --diff-filter=ACMRT -z -- "${scripts[@]}" >"${snapshot}/paths"
+	[[ -s "${snapshot}/paths" ]] || return 0
+	mkdir -p -- "${snapshot}/tree/"{.githooks,tools}
+
+	# Read raw blobs from Git's active index, including partial and path-only commits.
+	while IFS= read -r -d '' file; do
+		if [[ "${file}" == */* ]]; then mkdir -p -- "${snapshot}/tree/${file%/*}"; fi
+		git cat-file blob ":${file}" >"${snapshot}/tree/${file}"
+		git --literal-pathspecs diff --cached --no-ext-diff --no-textconv --no-color --no-renames \
+			--unified=0 --inter-hunk-context=0 -- "${file}" |
+			sed -nE 's/^@@ -[^ ]+ \+([^ ]+) @@.*/\1/p' >"${snapshot}/tree/${file}.hunks"
+	done <"${snapshot}/paths"
+	for file in .githooks/Test-StagedScript.ps1 tools/ProfileValidation{AnalyzerSettings,ModuleVersions}.psd1; do
+		git cat-file blob ":${file}" >"${snapshot}/tree/${file}"
+	done
+	pwsh -NoProfile -NonInteractive -File "${snapshot}/tree/.githooks/Test-StagedScript.ps1" "${snapshot}/paths"
+}
+
+main "$@"

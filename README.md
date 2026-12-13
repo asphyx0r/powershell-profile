@@ -24,7 +24,13 @@ an installer prompt, enter uppercase `Y`.
 
 The installer deploys the profile and the repository's
 `tools/Initialize-PsmuxWorkspace.ps1` companion, which it installs as
-`Psmux-Init.ps1`.
+`Psmux-Init.ps1`. On one computer, installations targeting the same profile
+directory run one at a time. When `Current` and `All` share that directory,
+installing the second scope keeps an identical companion in place. If it needs to
+change, the installer warns that the replacement affects both scopes and
+asks for confirmation. Use `--dry-run` to preview the impact or `--force`
+to approve the replacement without a prompt. The installer saves the
+previous companion alongside the replacement.
 
 On Windows, installation preserves the Internet zone mark on downloaded
 scripts, including with `--force`. After reviewing the source, you can
@@ -63,9 +69,11 @@ $PsmuxWorkspace = @{
 }
 ```
 
-With the workspace configured and `psmux` and `codex` on `PATH`, the profile can
-start the workspace when you open an interactive console outside PSMux. If
-startup fails, the PowerShell prompt remains available.
+The profile starts a configured workspace when you open an interactive console
+outside PSMux. If the `psmux` executable or the installed `Psmux-Init.ps1`
+companion is missing, the profile names it in a warning and returns to the
+PowerShell prompt. The companion checks for `codex` on `PATH` only when it
+needs to create the `codex` session.
 
 Capture of the Codex pane is disabled by default. To record a **new** Codex
 session, add these settings after the workspace definition. Choose an existing
@@ -106,20 +114,34 @@ The installed PPM, continuum, logging and resurrect plugin files matched
 revision `0805ad25410d5d82be779bee6f95be7dd2fcfd77` of the
 [PSMux plugins repository](https://github.com/psmux/psmux-plugins/tree/0805ad25410d5d82be779bee6f95be7dd2fcfd77),
 allowing for Windows line endings. PPM installs copies of the plugin
-directories. To compare their actual contents, run this check in a scratch
-directory. A difference or a missing file requires review.
+directories. For each update, prepare the four proposed plugin copies in a
+staging directory and select the full upstream commit you have reviewed.
+Run the check below from an empty scratch directory. Set `$pluginRoot` to
+the staging directory for an update or use the installed path shown here
+to verify an existing installation.
 
 ```powershell
+$revision = '0805ad25410d5d82be779bee6f95be7dd2fcfd77'
+$pluginRoot = Join-Path $HOME '.psmux/plugins'
 git clone --no-checkout https://github.com/psmux/psmux-plugins.git plugin-reference
-git -C plugin-reference checkout --detach 0805ad25410d5d82be779bee6f95be7dd2fcfd77
+if ($LASTEXITCODE -ne 0) { throw 'Could not clone the plugin reference.' }
+git -C plugin-reference checkout --detach $revision
+if ($LASTEXITCODE -ne 0) { throw "Could not check out $revision." }
 $plugins = 'ppm', 'psmux-continuum', 'psmux-logging', 'psmux-resurrect'
 foreach ($name in $plugins) {
-    $installed = Join-Path $HOME ".psmux/plugins/$name"
+    $installed = Join-Path $pluginRoot $name
     $reference = Join-Path plugin-reference $name
+    if (-not (Test-Path -LiteralPath $installed -PathType Container)) {
+        throw "Missing plugin directory: $name"
+    }
     git diff --no-index --ignore-cr-at-eol -- $reference $installed
-    if ($LASTEXITCODE -ne 0) { throw "Verify the installed plugin: $name" }
+    if ($LASTEXITCODE -ne 0) { throw "Plugin verification failed: $name" }
 }
 ```
+
+Stop the update if any comparison fails. After all four pass, install
+the verified copies, repeat the comparison against the installed path
+and record the reviewed revision here.
 
 ## Validation
 
@@ -137,6 +159,40 @@ run PSScriptAnalyzer on production files and execute the Pester suites in
 `tests/`. Exported kits use the root, `tools/` and `tests/` directories.
 They write reports to `tools/reports/` by default. Validate the live Windows
 and PSMux behavior separately.
+
+The Windows CI runs the suite in parallel on PowerShell 7.2.11 and 7.7.1.
+PSScriptAnalyzer 1.24.0 requires .NET 8 or later. When testing 7.2.11,
+pass `-AnalyzerPowerShellPath` with the full path of a PowerShell 7.4+
+executable. Parsing and Pester still run under 7.2.11. The quality summary
+records both engine versions. A successful CI run retains the tested commit,
+the summary and the NUnit results for each engine. If validation stops
+before Pester runs, the artifact lists the reports produced up to that point.
+
+After the first successful workflow run, select **Profile quality** as a
+required check for `main`. Verify on a pull request that a failing check
+blocks merging and that a corrected revision clears the block.
+
+### Git hooks
+
+On Windows, put PowerShell 7.4 or later on `PATH` as `pwsh` for the pinned
+PSScriptAnalyzer module. Install the validation modules as described above.
+Enable the hooks in each development clone with Git for Windows.
+
+```powershell
+git config --local core.hooksPath .githooks
+```
+
+Before a commit, Git checks staged PowerShell changes for trailing whitespace,
+trailing blank lines, tabs in indentation and spacing around operators and
+pipes. The hook parses each changed script and runs PSScriptAnalyzer against
+its indexed contents. The commit message hook checks the Conventional
+Commit header, line lengths and trailer
+syntax specified in [COMMIT_RULES.md](COMMIT_RULES.md). Review the English
+wording, scope and accuracy of the description before committing.
+
+Before a push, each destination branch revision runs the Pester tests tagged
+`PrePush` in a temporary directory. They include the shell administrator and
+PSMux capture type contracts. A failing check stops the commit or push.
 
 ### Script naming exceptions
 

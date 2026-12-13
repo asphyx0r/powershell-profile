@@ -346,6 +346,85 @@ function Get-UniqueBackupPath([string] $TargetPath) {
     return "$TargetPath.bak-$timestamp-$([guid]::NewGuid().ToString('N'))"
 }
 
+function ConvertTo-ExtendedWindowsPath([string] $Path) {
+    if ($Path.StartsWith('\\?\') -or $Path.StartsWith('\\.\')) { return $Path }
+    if ($Path.StartsWith('\\')) { return '\\?\UNC\' + $Path.Substring(2) }
+    return '\\?\' + $Path
+}
+
+function Get-ProfileDirectoryIdentity([string] $Directory) {
+    if (-not $IsWindows) { return $Directory }
+    if (-not ('PowerShellProfile.DirectoryIdentity' -as [type])) {
+        Add-Type -Namespace PowerShellProfile -Name DirectoryIdentity -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(
+    string path, uint access, System.IO.FileShare sharing, IntPtr security, System.IO.FileMode mode,
+    uint flags, IntPtr template);
+
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+private static extern uint GetFinalPathNameByHandleW(
+    Microsoft.Win32.SafeHandles.SafeFileHandle handle, System.Text.StringBuilder path, uint size, uint flags);
+
+public static string GetFinalPath(string path)
+{
+    const uint directoryBackupSemantics = 0x02000000;
+    const uint ntVolumeName = 2;
+    var sharing = System.IO.FileShare.ReadWrite | System.IO.FileShare.Delete;
+    using (var handle = CreateFileW(path, 0, sharing, IntPtr.Zero, System.IO.FileMode.Open,
+                                    directoryBackupSemantics, IntPtr.Zero))
+    {
+        if (handle.IsInvalid)
+        {
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        }
+        var buffer = new System.Text.StringBuilder(32768);
+        uint length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Capacity, ntVolumeName);
+        if (length == 0)
+        {
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        }
+        if (length >= buffer.Capacity)
+        {
+            throw new System.IO.PathTooLongException(path);
+        }
+        return buffer.ToString();
+    }
+}
+'@
+    }
+    $ancestor = Get-NearestExistingDirectory -Path $Directory
+    $finalPath = [PowerShellProfile.DirectoryIdentity]::GetFinalPath((ConvertTo-ExtendedWindowsPath $ancestor))
+    $remaining = [IO.Path]::GetRelativePath($ancestor, $Directory)
+    if ($remaining -cne '.') { $finalPath = [IO.Path]::Combine($finalPath, $remaining) }
+    return $finalPath.ToUpperInvariant()
+}
+
+function Enter-ProfileInstallLock([string] $Directory, [bool] $VerboseLogging) {
+    $key = Get-ProfileDirectoryIdentity -Directory $Directory
+    $hash = [System.Security.Cryptography.SHA256]::Create()
+    try { $digest = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($key))) }
+    finally { $hash.Dispose() }
+    $name = "PowerShellProfileInstall-$digest"
+    if ($IsWindows) { $name = "Global\$name" }
+    $created = $false
+    $mutex = [Threading.Mutex]::new($true, $name, [ref] $created)
+    if (-not $created) {
+        try {
+            Write-DebugLog "Waiting for another installation in: $Directory" $VerboseLogging
+            $null = $mutex.WaitOne()
+        }
+        catch [Threading.AbandonedMutexException] {
+            # WaitOne grants ownership when the previous installer terminated unexpectedly.
+            Write-CliWarning "The previous installer exited while holding the lock for '$Directory'."
+        }
+        catch {
+            $mutex.Dispose()
+            throw
+        }
+    }
+    return $mutex
+}
+
 function Test-PathsEqual([string] $FirstPath, [string] $SecondPath) {
     $comparison = if ($IsWindows) {
         [System.StringComparison]::OrdinalIgnoreCase
@@ -472,6 +551,9 @@ function Write-InstallationPlan([pscustomobject] $Context, [bool] $DryRun) {
     elseif ($Context.PsmuxPathsEqual) {
         [Console]::Out.WriteLine('  Companion action: none; source is already at the target path')
     }
+    elseif ($Context.SharedCompanionUnchanged) {
+        [Console]::Out.WriteLine('  Companion action: keep the identical shared companion')
+    }
     elseif ($Context.PsmuxTargetExists) {
         [Console]::Out.WriteLine("  Companion backup: save replaced file to $($Context.PsmuxBackupPath)")
         [Console]::Out.WriteLine('  Companion action: replace the existing companion file')
@@ -503,9 +585,7 @@ function Get-InstalledFileState([string] $Path) {
     $streams = [ordered]@{}
     if ($IsWindows) {
         # PowerShell enumerates streams with FindFirstStreamW, which needs the extended form for long paths.
-        $streamPath = if ($Path.StartsWith('\\?\') -or $Path.StartsWith('\\.\')) { $Path }
-        elseif ($Path.StartsWith('\\')) { '\\?\UNC\' + $Path.Substring(2) }
-        else { '\\?\' + $Path }
+        $streamPath = ConvertTo-ExtendedWindowsPath -Path $Path
         $items = Get-Item -LiteralPath $streamPath -Stream * -Force -ErrorAction Stop | Sort-Object -Property Stream
         foreach ($item in $items) {
             if ($item.Stream -cne ':$DATA') {
@@ -692,19 +772,23 @@ catch [System.ArgumentException] {
     exit $ExitCliError
 }
 
+$installLock = $null
 try {
     Write-DebugLog 'CLI arguments parsed successfully.' $options.Verbose
     if ($options.Force) {
         Write-CliWarning '--force is active; all interactive confirmations will be skipped.'
     }
 
-    $repositoryProfilePath = Join-Path (Split-Path -Parent $PSScriptRoot) 'Microsoft.PowerShell_profile.ps1'
-    $sourcePath = Resolve-ProfileSource ($options.Profile ?? $repositoryProfilePath)
     $targetPath = Resolve-ProfileTarget $options.Target
     $targetDirectory = [System.IO.Path]::GetDirectoryName($targetPath)
     if ([string]::IsNullOrWhiteSpace($targetDirectory)) {
         throw "Unable to resolve the target profile directory from: $targetPath"
     }
+    if (-not $options.DryRun) {
+        $installLock = Enter-ProfileInstallLock -Directory $targetDirectory -VerboseLogging $options.Verbose
+    }
+    $repositoryProfilePath = Join-Path (Split-Path -Parent $PSScriptRoot) 'Microsoft.PowerShell_profile.ps1'
+    $sourcePath = Resolve-ProfileSource ($options.Profile ?? $repositoryProfilePath)
     if (Test-Path -LiteralPath $targetPath -PathType Container) {
         throw "Target profile path is occupied by a directory: $targetPath"
     }
@@ -754,7 +838,23 @@ try {
     $psmuxHash = if ($psmuxSourceExists) { Get-ValidatedScriptHash -Path $psmuxSourcePath }
     $psmuxMark = if ($psmuxSourceExists) { Get-InternetMarkHash -Path $psmuxSourcePath }
     $psmuxPathsEqual = $psmuxSourceExists -and (Test-PathsEqual $psmuxSourcePath $psmuxTargetPath)
-    $psmuxBackupPath = if ($psmuxSourceExists -and $psmuxTargetExists -and -not $psmuxPathsEqual) {
+    $sharedCompanionUnchanged = $false
+    if ($psmuxSourceExists -and $psmuxTargetExists -and -not $psmuxPathsEqual) {
+        $otherScope = if ($options.Target -ceq 'Current') { 'All' } else { 'Current' }
+        $otherProfile = Resolve-ProfileTarget $otherScope
+        $otherDirectory = [IO.Path]::GetDirectoryName($otherProfile)
+        if ((Test-Path -LiteralPath $otherProfile -PathType Leaf) -and
+            ((Test-PathsEqual $targetDirectory $otherDirectory) -or
+                (Get-ProfileDirectoryIdentity $targetDirectory) -ceq (Get-ProfileDirectoryIdentity $otherDirectory))) {
+            $sharedCompanionUnchanged = $psmuxHash -ceq (Get-ProfileStreamHash -Path $psmuxTargetPath) -and
+                $psmuxMark -ceq (Get-InternetMarkHash -Path $psmuxTargetPath)
+            if (-not $sharedCompanionUnchanged) {
+                Write-CliWarning "Replacing $psmuxTargetName affects both Current and All profiles."
+            }
+        }
+    }
+    $installCompanion = $psmuxSourceExists -and -not $psmuxPathsEqual -and -not $sharedCompanionUnchanged
+    $psmuxBackupPath = if ($installCompanion -and $psmuxTargetExists) {
         Get-UniqueBackupPath $psmuxTargetPath
     }
     else {
@@ -775,6 +875,7 @@ try {
         PsmuxTargetPath = $psmuxTargetPath
         PsmuxTargetExists = $psmuxTargetExists
         PsmuxPathsEqual = $psmuxPathsEqual
+        SharedCompanionUnchanged = $sharedCompanionUnchanged
         PsmuxBackupPath = $psmuxBackupPath
     }
 
@@ -826,7 +927,7 @@ try {
     }
 
     $installedCompanion = $null
-    if ($psmuxSourceExists -and -not $psmuxPathsEqual) {
+    if ($installCompanion) {
         if (Test-Path -LiteralPath $psmuxTargetPath -PathType Container) {
             throw "Target companion path is occupied by a directory: $psmuxTargetPath"
         }
@@ -904,4 +1005,10 @@ try {
 catch {
     Write-CliError -Message $_.Exception.Message
     exit $ExitRuntimeError
+}
+finally {
+    if ($null -ne $installLock) {
+        $installLock.ReleaseMutex()
+        $installLock.Dispose()
+    }
 }

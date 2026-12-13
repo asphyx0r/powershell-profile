@@ -1319,18 +1319,22 @@ function Start-PsmuxWorkspace {
         return
     }
 
+    if (-not (Get-Command -Name psmux -CommandType Application -ErrorAction SilentlyContinue)) {
+        Write-Warning "L'exécutable psmux est introuvable dans PATH."
+        return
+    }
     $psmuxInit = Join-Path -Path $PSScriptRoot -ChildPath 'Psmux-Init.ps1'
+    if (-not (Test-Path -LiteralPath $psmuxInit -PathType Leaf)) {
+        Write-Warning "Le compagnon PSMux est introuvable : '$psmuxInit'."
+        return
+    }
 
-    if (
-        (Get-Command -Name psmux -ErrorAction SilentlyContinue) -and
-        (Test-Path -LiteralPath $psmuxInit -PathType Leaf)
-    ) {
-        try {
-            & $psmuxInit -Workspace $PsmuxWorkspace -ErrorAction Stop
-        }
-        catch {
-            Write-Warning "Impossible de démarrer psmux : $($_.Exception.Message)"
-        }
+    try {
+        & $psmuxInit -Workspace $PsmuxWorkspace -ErrorAction Stop
+    }
+    catch {
+        $startupError = $_
+        Write-Warning "Impossible de démarrer psmux : $($startupError.Exception.Message)"
     }
 }
 

@@ -85,7 +85,7 @@ Describe 'Rechargement dans la portée appelante' {
     }
 }
 
-Describe 'Contrôle syntaxique sans exécution' {
+Describe 'Contrôle syntaxique sans exécution' -Tag 'PrePush' {
     BeforeEach {
         $caseDirectory = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         $null = New-Item -ItemType Directory -Path $caseDirectory
@@ -486,6 +486,15 @@ exit 0
 }
 
 Describe 'Chargement isolé et non-régression' {
+    It 'applique les cas communs de démarrage interactif au profil déployé seul' {
+        $profileCopy = Join-Path $TestDrive 'Microsoft.PowerShell_profile.ps1'
+        Copy-Item -LiteralPath $script:ProfilePathUnderTest -Destination $profileCopy
+        $probe = Join-Path $PSScriptRoot 'Invoke-InteractiveStartupProbe.ps1'
+        $output = & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $probe `
+            -Path $profileCopy -GuardName Test-ProfileInteractiveSession 2>&1
+        $LASTEXITCODE | Should -Be 0 -Because "le banc de démarrage doit réussir ($output)"
+    }
+
     It 'quitte immédiatement sans effet de bord lorsque le profil interactif est désactivé (<LoadCount> chargement(s))' -ForEach @(
         @{ LoadCount = 1 }
         @{ LoadCount = 2 }
@@ -603,7 +612,16 @@ Describe 'Démarrage du profil interactif complet' {
             function Test-FixtureInteractive { $true }
             function Get-FixtureAdminStatus { [pscustomobject]@{ AccountAdmin = $admin; IsShellElevated = $elevated } }
             function Initialize-FixtureEncoding { }
-            function psmux { throw 'Exécution de psmux inattendue.' }
+            function Get-FixtureCommand {
+                [CmdletBinding()]
+                param([string] $Name, [string] $CommandType)
+                if ($Name -eq 'psmux') {
+                    if (-not $missingPsmux) { [pscustomobject]@{ CommandType = 'Application' } }
+                    return
+                }
+                Microsoft.PowerShell.Core\Get-Command @PSBoundParameters
+            }
+            Set-Alias -Name Get-Command -Value Get-FixtureCommand
             Set-Alias -Name Test-ProfileInteractiveSession -Value Test-FixtureInteractive
             Set-Alias -Name Get-ShellAdminStatus -Value Get-FixtureAdminStatus
             Set-Alias -Name Initialize-ProfileEncoding -Value Initialize-FixtureEncoding
@@ -701,6 +719,31 @@ Describe 'Démarrage du profil interactif complet' {
         $shell.Streams.Error | Should -BeNullOrEmpty
     }
 
+    It 'nomme <Missing> absent et rend le prompt après le chargement' -ForEach @(
+        @{ Missing = 'psmux'; Diagnostic = '(?i)psmux.+PATH' }
+        @{ Missing = 'Psmux-Init.ps1'; Diagnostic = 'Psmux-Init\.ps1' }
+    ) {
+        Set-Content -LiteralPath $script:FixtureLocalProfile -Value '$PsmuxWorkspace = @{ MainToolsPath = ''test'' }'
+        $shell.Runspace.SessionStateProxy.SetVariable('missingPsmux', ($Missing -eq 'psmux'))
+        if ($Missing -eq 'psmux') {
+            Set-Content -LiteralPath $script:FixtureCompanion -Value 'throw ''compagnon appelé malgré le binaire absent'''
+        }
+        $null = $shell.AddScript({ . $fixtureProfile; prompt })
+        @($shell.Invoke()) | Should -Not -BeNullOrEmpty
+        $shell.Streams.Warning | Should -HaveCount 1
+        $shell.Streams.Warning[0].Message | Should -Match $Diagnostic
+        $shell.Streams.Error | Should -BeNullOrEmpty
+    }
+
+    It 'reste silencieux si le workspace est vide même sans binaire ni compagnon' {
+        Set-Content -LiteralPath $script:FixtureLocalProfile -Value '$PsmuxWorkspace = @{}'
+        $shell.Runspace.SessionStateProxy.SetVariable('missingPsmux', $true)
+        $null = $shell.AddScript({ . $fixtureProfile; prompt })
+        @($shell.Invoke()) | Should -Not -BeNullOrEmpty
+        $shell.Streams.Warning | Should -BeNullOrEmpty
+        $shell.Streams.Error | Should -BeNullOrEmpty
+    }
+
     It 'ignore le démarrage sans profil local et tolère les modules absents' {
         Set-Content -LiteralPath $script:FixtureCompanion -Value 'throw ''démarrage inattendu'''
         $null = $shell.AddScript({ . $fixtureProfile; $moduleQueries })
@@ -745,7 +788,7 @@ function Get-FixtureReadLine { 'chargé' }
     }
 }
 
-Describe 'Statut administrateur du shell' -Skip:(-not $IsWindows) {
+Describe 'Statut administrateur du shell' -Tag 'PrePush' -Skip:(-not $IsWindows) {
     It 'renvoie deux booléens et peut être invoqué plusieurs fois' {
         $firstStatus = Get-ShellAdminStatus -ErrorAction Stop
         $secondStatus = Get-ShellAdminStatus -ErrorAction Stop

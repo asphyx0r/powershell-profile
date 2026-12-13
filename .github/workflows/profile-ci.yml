@@ -1,0 +1,155 @@
+name: Profile CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: profile-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows PowerShell ${{ matrix.version }}
+    runs-on: windows-2025
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: '7.2.11'
+            sha256: 53225f39bb2d8c4d65e8baacaddc49bf642289975ca58aed3a25c0fd31d9eadc
+          - version: '7.7.1'
+            sha256: 8f4c3878c8da9a5a599c23294fd585ab3c4269a4ec140cf18b7904cdca132a48
+    env:
+      TEST_VERSION: ${{ matrix.version }}
+      ARCHIVE_SHA256: ${{ matrix.sha256 }}
+    steps:
+      - name: Check out the tested revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Record the tested commit
+        shell: pwsh
+        run: |
+          $reports = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'profile-reports')
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $sha -ne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+          Set-Content -LiteralPath (Join-Path $reports 'commit.txt') -Value $sha
+
+      - name: Download and verify the PowerShell runtime
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'powershell.zip'
+          $asset = "PowerShell-$env:TEST_VERSION-win-x64.zip"
+          $release = "https://github.com/PowerShell/PowerShell/releases/download/v$env:TEST_VERSION"
+          Invoke-WebRequest -Uri "$release/$asset" -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive).Hash -ne $env:ARCHIVE_SHA256) {
+              throw "Unexpected SHA-256 for $asset"
+          }
+          [IO.Compression.ZipFile]::ExtractToDirectory($archive, (Join-Path $env:RUNNER_TEMP 'pwsh'))
+          $exe = Join-Path $env:RUNNER_TEMP 'pwsh/pwsh.exe'
+          $actual = & $exe -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $env:TEST_VERSION) { throw 'Unexpected PowerShell version' }
+          Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'profile-reports/runtime.txt') -Value $actual
+
+      - name: Install pinned validation modules and run the quality suite
+        shell: pwsh
+        run: |
+          $modules = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'profile-modules')
+          $versions = Import-PowerShellDataFile ./tools/ProfileValidationModuleVersions.psd1
+          foreach ($name in $versions.Keys) {
+              Save-PSResource -Name $name -Version "[$($versions[$name])]" -Repository PSGallery `
+                  -TrustRepository -Path $modules.FullName -ErrorAction Stop
+          }
+          $env:PSModulePath = $modules.FullName + [IO.Path]::PathSeparator + $env:PSModulePath
+          "PSModulePath=$env:PSModulePath" >> $env:GITHUB_ENV
+          $exe = Join-Path $env:RUNNER_TEMP 'pwsh/pwsh.exe'
+          $reports = Join-Path $env:RUNNER_TEMP 'profile-reports'
+          $parameters = @{}
+          if ([version]$env:TEST_VERSION -lt [version]'7.4') {
+              $parameters.AnalyzerPowerShellPath = (Get-Process -Id $PID).Path
+          }
+          & $exe -NoProfile -NonInteractive -File ./tools/Test-ProfileQuality.ps1 `
+              -ReportDirectory $reports @parameters
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $summary = Get-Content -Raw -LiteralPath (Join-Path $reports 'quality-summary.json') | ConvertFrom-Json
+          if (-not $summary.Success -or $summary.PowerShell -ne $env:TEST_VERSION) {
+              throw 'Quality suite did not pass under the requested runtime.'
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $reports 'pester-results.xml') -PathType Leaf)) {
+              throw 'The Pester NUnit report is missing.'
+          }
+
+      - name: Describe a failure before the quality summary
+        if: failure()
+        shell: pwsh
+        run: |
+          $reports = Join-Path $env:RUNNER_TEMP 'profile-reports'
+          $summary = Join-Path $reports 'quality-summary.json'
+          if ((Test-Path -LiteralPath $reports) -and -not (Test-Path -LiteralPath $summary)) {
+              $files = @(Get-ChildItem -LiteralPath $reports -File | Select-Object -ExpandProperty Name)
+              [ordered]@{
+                  Success = $false
+                  RequestedPowerShell = $env:TEST_VERSION
+                  ReportsProduced = $files
+                  Reason = 'Validation stopped before the complete summary. See the failed step and available reports.'
+              } | ConvertTo-Json | Set-Content -LiteralPath $summary
+          }
+
+      - name: Exercise Git hooks in a disposable local clone
+        if: matrix.version == '7.7.1'
+        shell: bash
+        run: bash tests/test-git-hooks.sh
+
+      - name: Retain commit, versions and reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: profile-${{ github.sha }}-pwsh-${{ matrix.version }}
+          path: ${{ runner.temp }}/profile-reports/
+          retention-days: 7
+
+  quality:
+    name: Profile quality
+    if: ${{ always() }}
+    needs: windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every Windows task to pass
+        env:
+          WINDOWS_RESULT: ${{ needs.windows.result }}
+        run: test "$WINDOWS_RESULT" = success
+
+      - name: Check out commit history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate source commit messages
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          TIP_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $range = $env:TIP_SHA
+          if ($env:BASE_SHA -and $env:BASE_SHA -notmatch '^0+$') {
+              $range = "$env:BASE_SHA..$env:TIP_SHA"
+          }
+          $commits = @(git rev-list --no-merges $range)
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot enumerate source commits' }
+          $file = Join-Path $env:RUNNER_TEMP 'commit-message.txt'
+          foreach ($commit in $commits) {
+              $message = git show -s --format=%B $commit
+              if ($LASTEXITCODE -ne 0) { throw "Cannot read commit $commit" }
+              Set-Content -LiteralPath $file -Value $message -Encoding utf8NoBOM
+              & ./.githooks/Test-CommitMessage.ps1 -MessageFile $file
+          }

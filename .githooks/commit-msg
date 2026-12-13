@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+snapshot=$(mktemp -d)
+trap 'rm -rf -- "${snapshot}"' EXIT
+git cat-file blob ':.githooks/Test-CommitMessage.ps1' >"${snapshot}/Test-CommitMessage.ps1"
+
+message=$1
+cleanup=$(git config --default default --get commit.cleanup)
+if [[ "${cleanup}" == strip || ("${cleanup}" == default && "${GIT_EDITOR:-}" != :) ]]; then
+	git stripspace --strip-comments <"${message}" >"${snapshot}/message"
+	message="${snapshot}/message"
+fi
+pwsh -NoProfile -NonInteractive -File "${snapshot}/Test-CommitMessage.ps1" -MessageFile "${message}"

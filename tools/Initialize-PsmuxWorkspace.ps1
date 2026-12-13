@@ -340,47 +340,21 @@ function Get-PsmuxInitContext {
         [string] $PsmuxExecutablePath,
 
         [Parameter(Mandatory)]
-        [ValidateNotNullOrEmpty()]
-        [string] $MainToolsPath,
-
-        [Parameter(Mandatory)]
-        [ValidateNotNullOrEmpty()]
-        [string] $CodexWorkspacePath,
-
-        [Parameter(Mandatory)]
-        [ValidateNotNullOrEmpty()]
-        [string] $GDrivePath
+        [System.Collections.IDictionary] $Directories
     )
 
-    $null = Get-PsmuxInitApplicationPath `
-        -Name 'codex' `
-        -MissingMessage 'Codex est introuvable dans PATH. Aucune session Codex ne sera créée.'
-
-    $directories = [ordered]@{
-        MainToolsPath      = $MainToolsPath
-        CodexWorkspacePath = $CodexWorkspacePath
-        GDrivePath         = $GDrivePath
-    }
-
-    foreach ($entry in $directories.GetEnumerator()) {
+    $context = @{ PsmuxExecutablePath = $PsmuxExecutablePath }
+    foreach ($entry in $Directories.GetEnumerator()) {
         if ([string]::IsNullOrWhiteSpace([string] $entry.Value)) {
             throw "Le chemin '$($entry.Key)' est vide."
         }
         if (-not (Test-Path -LiteralPath $entry.Value -PathType Container)) {
             throw "Le répertoire '$($entry.Value)' requis par '$($entry.Key)' n'existe pas."
         }
+        $context[$entry.Key] = (Resolve-Path -LiteralPath $entry.Value -ErrorAction Stop).ProviderPath
     }
 
-    $resolvedMainToolsPath = (Resolve-Path -LiteralPath $MainToolsPath -ErrorAction Stop).ProviderPath
-    $resolvedCodexWorkspacePath = (Resolve-Path -LiteralPath $CodexWorkspacePath -ErrorAction Stop).ProviderPath
-    $resolvedGDrivePath = (Resolve-Path -LiteralPath $GDrivePath -ErrorAction Stop).ProviderPath
-
-    return [pscustomobject]@{
-        PsmuxExecutablePath = $psmuxExecutablePath
-        MainToolsPath       = $resolvedMainToolsPath
-        CodexWorkspacePath  = $resolvedCodexWorkspacePath
-        GDrivePath          = $resolvedGDrivePath
-    }
+    return [pscustomobject] $context
 }
 
 function Invoke-PsmuxSessionCleanup {
@@ -542,13 +516,10 @@ function Invoke-PsmuxCodexSessionSetup {
 function Invoke-PsmuxInitialization {
     [CmdletBinding()]
     param(
-        [ValidateNotNullOrEmpty()]
         [string] $MainToolsPath,
 
-        [ValidateNotNullOrEmpty()]
         [string] $CodexWorkspacePath,
 
-        [ValidateNotNullOrEmpty()]
         [string] $GDrivePath,
 
         [ValidateScript({ $_ -is [bool] })]
@@ -564,11 +535,17 @@ function Invoke-PsmuxInitialization {
     $codexExists = Test-PsmuxSession -ExecutablePath $psmuxExecutablePath -Name 'codex'
 
     if (-not $mainExists -or -not $codexExists) {
-        $prerequisites = Get-PsmuxInitContext `
-            -PsmuxExecutablePath $psmuxExecutablePath `
-            -MainToolsPath $MainToolsPath `
-            -CodexWorkspacePath $CodexWorkspacePath `
-            -GDrivePath $GDrivePath
+        $directories = [ordered]@{}
+        if (-not $mainExists) {
+            $directories.MainToolsPath = $MainToolsPath
+            $directories.GDrivePath = $GDrivePath
+        }
+        $directories.CodexWorkspacePath = $CodexWorkspacePath
+        if (-not $codexExists) {
+            $null = Get-PsmuxInitApplicationPath -Name 'codex' `
+                -MissingMessage 'Codex est introuvable dans PATH. Aucune session Codex ne sera créée.'
+        }
+        $prerequisites = Get-PsmuxInitContext -PsmuxExecutablePath $psmuxExecutablePath -Directories $directories
 
         $captureCommand = $null
         if ($EnableCodexCapture -and -not $codexExists) {

@@ -15,6 +15,33 @@ $Action
 }
 "@ | Set-Content -LiteralPath $setup
     }
+    function Invoke-CaseInstallerProcess([string] $WorkingDirectory, [string] $Scope, [string] $Destination) {
+        $start = [Diagnostics.ProcessStartInfo]::new($script:PwshExecutable)
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.RedirectStandardInput = $true
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
+        foreach ($argument in @(
+                '-NoProfile', '-NonInteractive', '-File', $script:InstallHarness, $script:Installer,
+                $Destination, $WorkingDirectory, '--target', $Scope, '--profile', 'custom.ps1',
+                '--force', '--verbose'
+            )) {
+            $start.ArgumentList.Add($argument)
+        }
+        $process = [Diagnostics.Process]::Start($start)
+        $null = $process.StandardOutput.ReadToEndAsync()
+        return $process
+    }
+    function Wait-InstallerDiagnostic([Diagnostics.Process] $Process, [string] $Message) {
+        do {
+            $read = $Process.StandardError.ReadLineAsync()
+            if (-not $read.Wait(120000)) { throw "Timed out waiting for '$Message'." }
+            $line = $read.Result
+            if ($null -eq $line) { return $false }
+        } until ($line.Contains($Message))
+        return $true
+    }
     function Wait-MarkedFixture([string[]] $Paths) {
         $wait = [Diagnostics.Stopwatch]::StartNew()
         do {
@@ -64,6 +91,13 @@ Describe 'Déploiement isolé du profil' {
         $caseDirectory = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         $null = New-Item -ItemType Directory -Path $caseDirectory
         $script:Destination = Join-Path $caseDirectory 'destination'
+        $script:DirectoryJunction = $null
+    }
+    AfterEach {
+        if ($script:DirectoryJunction) {
+            $script:DirectoryJunction.Delete()
+            $script:DirectoryJunction.FullName | Should -Not -Exist
+        }
     }
 
     It 'rejette <InvalidFile> ligne 2 avant toute écriture (simulation <DryRun>)' -ForEach @(
@@ -102,6 +136,150 @@ Describe 'Déploiement isolé du profil' {
         }
         (Invoke-CaseInstaller @('--profile', 'custom.ps1', '--force')).Code | Should -Be 0
         (Join-Path $caseDirectory 'executed.txt') | Should -Not -Exist
+    }
+
+    It 'sérialise deux installations (<SecondScope>, jonction <ViaJunction>, cible existante <Existing>)' -ForEach @(
+        @{ SecondScope = 'Current'; ViaJunction = $false; Existing = $true }
+        @{ SecondScope = 'All'; ViaJunction = $false; Existing = $true }
+        if ($IsWindows) {
+            @{ SecondScope = 'Current'; ViaJunction = $true; Existing = $true }
+            @{ SecondScope = 'All'; ViaJunction = $true; Existing = $false }
+        }
+    ) {
+        $secondDirectory = Join-Path $caseDirectory 'second'
+        $null = New-Item -ItemType Directory -Path $secondDirectory
+        $secondDestination = $script:Destination
+        if ($ViaJunction) {
+            $script:DirectoryJunction = New-Item -ItemType Junction -Path "$caseDirectory-junction" `
+                -Target $caseDirectory -ErrorAction Stop
+            $secondDestination = Join-Path $script:DirectoryJunction.FullName 'destination'
+        }
+        foreach ($name in 'custom.ps1', 'psmux-init.ps1') {
+            Set-Content -LiteralPath (Join-Path $caseDirectory $name) -Value "# first $name"
+            Set-Content -LiteralPath (Join-Path $secondDirectory $name) -Value "# second $name"
+        }
+        $current = Join-Path $script:Destination 'Microsoft.PowerShell_profile.ps1'
+        if ($Existing) {
+            $null = New-Item -ItemType Directory -Path $script:Destination
+            Set-Content -LiteralPath $current -Value '# initial profile'
+        }
+        Initialize-InstallInterleaving '$context.PsmuxBackupPath = $installedCompanion.BackupPath' {
+            [Console]::Error.WriteLine('Paused after companion installation.')
+            $null = [Console]::ReadLine()
+        }
+
+        $first = Invoke-CaseInstallerProcess -WorkingDirectory $caseDirectory -Scope Current `
+            -Destination $script:Destination
+        $second = $null
+        try {
+            (Wait-InstallerDiagnostic $first 'Paused after companion installation.') | Should -BeTrue
+            $second = Invoke-CaseInstallerProcess -WorkingDirectory $secondDirectory -Scope $SecondScope `
+                -Destination $secondDestination
+            $waited = Wait-InstallerDiagnostic $second 'Waiting for another installation'
+            $first.StandardInput.WriteLine()
+            foreach ($process in $first, $second) {
+                $diagnostics = $process.StandardError.ReadToEndAsync()
+                $process.WaitForExit(120000) | Should -BeTrue
+                $process.ExitCode | Should -Be 0 -Because $diagnostics.Result
+            }
+            $installedProfilePath = if ($SecondScope -eq 'Current') { $current }
+            else { Join-Path $script:Destination 'profile.ps1' }
+            $companion = Join-Path $script:Destination 'psmux-init.ps1'
+            (Get-FileHash -LiteralPath $installedProfilePath).Hash |
+                Should -Be (Get-FileHash -LiteralPath (Join-Path $secondDirectory 'custom.ps1')).Hash
+            (Get-FileHash -LiteralPath $companion).Hash |
+                Should -Be (Get-FileHash -LiteralPath (Join-Path $secondDirectory 'psmux-init.ps1')).Hash
+            if ($SecondScope -eq 'All') {
+                (Get-FileHash -LiteralPath $current).Hash |
+                    Should -Be (Get-FileHash -LiteralPath (Join-Path $caseDirectory 'custom.ps1')).Hash
+            }
+            $waited | Should -BeTrue
+        }
+        finally {
+            foreach ($process in $first, $second) {
+                if ($null -eq $process) { continue }
+                if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }
+                $process.Dispose()
+            }
+        }
+    }
+
+    It 'protège le compagnon partagé (<FirstScope> puis <SecondScope>, identique <Identical>, jonction <ViaJunction>)' -ForEach @(
+        @{ FirstScope = 'Current'; SecondScope = 'All'; Identical = $true; ViaJunction = $false }
+        @{ FirstScope = 'All'; SecondScope = 'Current'; Identical = $true; ViaJunction = $false }
+        @{ FirstScope = 'Current'; SecondScope = 'All'; Identical = $false; ViaJunction = $false }
+        @{ FirstScope = 'All'; SecondScope = 'Current'; Identical = $false; ViaJunction = $false }
+        if ($IsWindows) {
+            @{ FirstScope = 'Current'; SecondScope = 'All'; Identical = $false; ViaJunction = $true }
+        }
+    ) {
+        $source = Join-Path $caseDirectory 'custom.ps1'
+        $sourceCompanion = Join-Path $caseDirectory 'psmux-init.ps1'
+        Set-Content -LiteralPath $source -Value '# first profile'
+        Set-Content -LiteralPath $sourceCompanion -Value '# first companion'
+        $installed = Invoke-CaseInstaller @('--target', $FirstScope, '--profile', 'custom.ps1', '--force')
+        $installed.Code | Should -Be 0 -Because $installed.Text
+        if ($ViaJunction) {
+            $script:DirectoryJunction = New-Item -ItemType Junction -Path "$caseDirectory-junction" `
+                -Target $script:Destination -ErrorAction Stop
+            '$PROFILE.CurrentUserAllHosts = Join-Path "$WorkingDirectory-junction" "profile.ps1"' |
+                Set-Content -LiteralPath (Join-Path $caseDirectory 'interleaving.ps1')
+        }
+        $profiles = @{ Current = 'Microsoft.PowerShell_profile.ps1'; All = 'profile.ps1' }
+        $first = Join-Path $script:Destination $profiles[$FirstScope]
+        $second = Join-Path $script:Destination $profiles[$SecondScope]
+        $companion = Join-Path $script:Destination 'psmux-init.ps1'
+        $originalProfile = (Get-FileHash -LiteralPath $first).Hash
+        $originalCompanion = (Get-FileHash -LiteralPath $companion).Hash
+        $originalTime = [IO.File]::GetLastWriteTimeUtc($companion)
+        Set-Content -LiteralPath $source -Value '# second profile'
+        if (-not $Identical) { Set-Content -LiteralPath $sourceCompanion -Value '# second companion' }
+
+        $options = @('--target', $SecondScope, '--profile', 'custom.ps1')
+        $impact = '(?im)^WARNING:[^\r\n]*Psmux-Init\.ps1[^\r\n]*\bCurrent\b[^\r\n]*\bAll\b'
+        $preview = Invoke-CaseInstaller ($options + '--dry-run')
+        $preview.Code | Should -Be 0 -Because $preview.Text
+        if ($Identical) {
+            $preview.Text | Should -Not -Match $impact
+        }
+        else {
+            $preview.Text | Should -Match $impact
+            (Invoke-CaseInstaller $options).Code | Should -Be 3
+        }
+        $confirmation = Join-Path $caseDirectory 'confirmation.txt'
+        Set-Content -LiteralPath $confirmation -Value 'n' -NoNewline
+        if (-not $Identical) {
+            $refused = Invoke-CaseInstaller $options
+            $refused.Code | Should -Be 3
+            $refused.Text | Should -Match $impact
+            $refused.Text | Should -Match 'companion overwrite was not confirmed'
+            if ($SecondScope -eq 'All') { $options += '--force' }
+            else { Set-Content -LiteralPath $confirmation -Value 'Y' -NoNewline }
+        }
+        $second | Should -Not -Exist
+        @(Get-ChildItem -LiteralPath $script:Destination -Force).Count | Should -Be 2
+        (Get-FileHash -LiteralPath $first).Hash | Should -Be $originalProfile
+        (Get-FileHash -LiteralPath $companion).Hash | Should -Be $originalCompanion
+        [IO.File]::GetLastWriteTimeUtc($companion) | Should -Be $originalTime
+
+        $result = Invoke-CaseInstaller $options
+        $result.Code | Should -Be 0 -Because $result.Text
+        (Get-FileHash -LiteralPath $first).Hash | Should -Be $originalProfile
+        (Get-FileHash -LiteralPath $second).Hash | Should -Be (Get-FileHash -LiteralPath $source).Hash
+        (Get-FileHash -LiteralPath $companion).Hash | Should -Be (Get-FileHash -LiteralPath $sourceCompanion).Hash
+        $backups = @(Get-ChildItem -LiteralPath $script:Destination -Filter 'psmux-init.ps1.bak-*')
+        if ($Identical) {
+            $result.Text | Should -Not -Match $impact
+            $backups.Count | Should -Be 0
+            [IO.File]::GetLastWriteTimeUtc($companion) | Should -Be $originalTime
+        }
+        else {
+            $result.Text | Should -Match $impact
+            if ($options -contains '--force') { $result.Text | Should -Not -Match 'overwrite the existing companion' }
+            else { $result.Text | Should -Match 'overwrite the existing companion' }
+            $backups.Count | Should -Be 1
+            (Get-FileHash -LiteralPath $backups[0].FullName).Hash | Should -Be $originalCompanion
+        }
     }
 
     It 'conserve les octets et les marques NTFS des deux sources (<Scope>, force <Force>, simulation <DryRun>)' `
@@ -619,5 +797,11 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
             $existingCompanion | Should -Not -Exist
         }
         @(Get-ChildItem -LiteralPath $script:Destination -Force).Count | Should -Be $FileCount
+        $retry = Invoke-CaseInstaller @('--target', 'Current', '--force')
+        $retry.Code | Should -Be 0 -Because $retry.Text
+        (Get-FileHash -LiteralPath $existingProfile).Hash |
+            Should -Be (Get-FileHash -LiteralPath (Join-Path $script:RepoRoot 'Microsoft.PowerShell_profile.ps1')).Hash
+        (Get-FileHash -LiteralPath $existingCompanion).Hash |
+            Should -Be (Get-FileHash -LiteralPath (Join-Path $script:RepoRoot 'tools/Initialize-PsmuxWorkspace.ps1')).Hash
     }
 }

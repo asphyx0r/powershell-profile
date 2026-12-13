@@ -29,6 +29,15 @@ BeforeAll {
 }
 
 Describe 'Garde non interactif psmux-init' {
+    It 'applique les cas communs de démarrage interactif au compagnon déployé seul' {
+        $companionCopy = Join-Path $TestDrive 'Psmux-Init.ps1'
+        Copy-Item -LiteralPath $script:PsmuxInitPathUnderTest -Destination $companionCopy
+        $probe = Join-Path $PSScriptRoot 'Invoke-InteractiveStartupProbe.ps1'
+        $output = & $script:PwshExecutable -NoProfile -NonInteractive -File $probe `
+            -Path $companionCopy -GuardName Test-PsmuxInitInteractiveSession 2>&1
+        $LASTEXITCODE | Should -Be 0 -Because "le banc de démarrage doit réussir ($output)"
+    }
+
     It 'quitte silencieusement avec -NonInteractive avant tout effet de bord' {
         $output = @(& $script:PwshExecutable -NoProfile -NonInteractive -File $script:PsmuxInitPathUnderTest 2>&1)
         $LASTEXITCODE | Should -Be 0
@@ -64,7 +73,7 @@ Describe 'Exécution native psmux centralisée' {
     }
 }
 
-Describe 'Détection des sessions psmux' {
+Describe 'Détection des sessions psmux' -Tag 'PrePush' {
     BeforeEach {
         $script:SessionExitCode = 0
         Mock Invoke-PsmuxCommand {
@@ -89,7 +98,7 @@ Describe 'Détection des sessions psmux' {
     }
 }
 
-Describe 'Validation des prérequis avant mutation' {
+Describe 'Validation des prérequis avant mutation' -Tag 'PrePush' {
     BeforeEach {
         Mock Get-PsmuxInitApplicationPath {
             if ($Name -eq 'psmux') { return 'C:\resolved\psmux.exe' }
@@ -114,6 +123,59 @@ Describe 'Validation des prérequis avant mutation' {
         } | Should -Throw '*missing-tools*'
 
         Should -Invoke Invoke-PsmuxCommand -Times 0 -Exactly
+    }
+
+    It 'exige le binaire codex avant toute création lorsque les deux sessions manquent' {
+        Mock Get-PsmuxInitApplicationPath { throw $MissingMessage } -ParameterFilter { $Name -eq 'codex' }
+        $paths = @{ MainToolsPath = $TestDrive; CodexWorkspacePath = $TestDrive; GDrivePath = $TestDrive }
+        { Invoke-PsmuxInitialization @paths } | Should -Throw '*Codex*PATH*'
+        Should -Invoke Invoke-PsmuxCommand -Times 0 -Exactly
+    }
+
+    It 'vérifie les seuls prérequis consommés (main existante = <MainExists>, codex existante = <CodexExists>)' -ForEach @(
+        @{ MainExists = $false; CodexExists = $false }
+        @{ MainExists = $false; CodexExists = $true }
+        @{ MainExists = $true; CodexExists = $false }
+        @{ MainExists = $true; CodexExists = $true }
+    ) {
+        $script:ExistingSessions = @{ main = $MainExists; codex = $CodexExists }
+        Mock Test-PsmuxSession { $script:ExistingSessions[$Name] }
+        if ($CodexExists) {
+            Mock Get-PsmuxInitApplicationPath { throw $MissingMessage } -ParameterFilter { $Name -eq 'codex' }
+        }
+        Mock Invoke-PsmuxCommand { [pscustomobject]@{ ExitCode = 0; Output = @('%1') } }
+        $paths = @{}
+        if (-not $MainExists) {
+            $paths.MainToolsPath = $TestDrive
+            $paths.GDrivePath = $TestDrive
+        }
+        if (-not $MainExists -or -not $CodexExists) { $paths.CodexWorkspacePath = $TestDrive }
+        if ($CodexExists) {
+            $paths.EnableCodexCapture = $true
+            $paths.LogDirectory = Join-Path $TestDrive 'journal-absent'
+        }
+
+        Invoke-PsmuxInitialization @paths
+
+        Should -Invoke Get-PsmuxInitApplicationPath -Times ([int](-not $CodexExists)) -Exactly -ParameterFilter {
+            $Name -eq 'codex'
+        }
+        Should -Invoke Invoke-PsmuxCommand -Times ([int](-not $MainExists)) -Exactly -ParameterFilter {
+            $ArgumentList[0] -eq 'new-session' -and $ArgumentList -contains 'main'
+        }
+        Should -Invoke Invoke-PsmuxCommand -Times ([int](-not $CodexExists)) -Exactly -ParameterFilter {
+            $ArgumentList[0] -eq 'new-session' -and $ArgumentList -contains 'codex'
+        }
+        Should -Invoke Invoke-PsmuxCommand -Times ([int](-not $MainExists)) -Exactly -ParameterFilter {
+            $ArgumentList[0] -eq 'split-window' -and $ArgumentList -contains 'main:git'
+        }
+        Should -Invoke Invoke-PsmuxCommand -Times ([int](-not $CodexExists)) -Exactly -ParameterFilter {
+            $ArgumentList[0] -eq 'send-keys'
+        }
+        Should -Invoke Invoke-PsmuxCommand -Times 0 -Exactly -ParameterFilter { $ArgumentList[0] -eq 'kill-session' }
+        Should -Invoke Invoke-PsmuxCommand -Times 1 -Exactly -ParameterFilter {
+            $Interactive -and ($ArgumentList -join ' ') -eq 'attach -t main'
+        }
     }
 
     It 'refuse un chemin de capture impropre avant de créer main ou codex' {
