@@ -4,6 +4,34 @@ BeforeAll {
             $InstallerPath $script:Destination (Split-Path -Parent $script:Destination) @Options 2>&1
         [pscustomobject]@{ Code = $LASTEXITCODE; Text = $output -join [Environment]::NewLine }
     }
+    function Initialize-InstallInterleaving([string] $Statement, [scriptblock] $Action) {
+        $matchesFound = @(Select-String -LiteralPath $script:Installer -SimpleMatch -Pattern $Statement |
+            Where-Object { $_.Line.Trim() -ceq $Statement })
+        $matchesFound.Count | Should -Be 1
+        $setup = Join-Path (Split-Path -Parent $script:Destination) 'interleaving.ps1'
+        @"
+`$null = Set-PSBreakpoint -Script `$Installer -Line $($matchesFound[0].LineNumber) -Action {
+$Action
+}
+"@ | Set-Content -LiteralPath $setup
+    }
+    function Wait-MarkedFixture([string[]] $Paths) {
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            try {
+                foreach ($path in $Paths) { $null = [IO.File]::ReadAllBytes($path) }
+                return
+            }
+            catch [System.UnauthorizedAccessException] {
+                $denial = $_
+                if ($wait.Elapsed.TotalSeconds -ge 30) {
+                    Write-Verbose -Message $denial.Exception.Message
+                    return
+                }
+                Start-Sleep -Milliseconds 500
+            }
+        } while ($true)
+    }
     $script:RepoRoot = Split-Path -Parent $PSScriptRoot
     $script:Installer = Join-Path $script:RepoRoot 'tools/Install-Profile.ps1'
     $script:PwshExecutable = (Get-Process -Id $PID).Path
@@ -24,6 +52,8 @@ if (Test-Path -LiteralPath $confirmationFile -PathType Leaf) {
     }
 }
 Set-Location -LiteralPath $WorkingDirectory
+$interleaving = Join-Path $WorkingDirectory 'interleaving.ps1'
+if (Test-Path -LiteralPath $interleaving) { . $interleaving }
 & $Installer @args
 exit $LASTEXITCODE
 '@ | Set-Content -LiteralPath $script:InstallHarness -Encoding utf8
@@ -72,6 +102,256 @@ Describe 'Déploiement isolé du profil' {
         }
         (Invoke-CaseInstaller @('--profile', 'custom.ps1', '--force')).Code | Should -Be 0
         (Join-Path $caseDirectory 'executed.txt') | Should -Not -Exist
+    }
+
+    It 'conserve les octets et les marques NTFS des deux sources (<Scope>, force <Force>, simulation <DryRun>)' `
+        -Skip:(-not $IsWindows) -ForEach @(
+        @{ Scope = 'Current'; Force = $false; Custom = $false; DryRun = $false }
+        @{ Scope = 'All';     Force = $true;  Custom = $true;  DryRun = $false }
+        @{ Scope = 'Current'; Force = $true;  Custom = $true;  DryRun = $true }
+    ) {
+        $toolDir = Join-Path $caseDirectory 'tools'
+        $null = New-Item -ItemType Directory -Path $toolDir, $script:Destination
+        $installer = Join-Path $toolDir 'Install-Profile.ps1'
+        Copy-Item -LiteralPath $script:Installer -Destination $installer
+        $sourceNames = if ($Custom) { 'custom.ps1', 'psmux-init.ps1' }
+        else { 'Microsoft.PowerShell_profile.ps1', 'tools/Initialize-PsmuxWorkspace.ps1' }
+        $targetProfile = if ($Scope -eq 'All') { 'profile.ps1' } else { 'Microsoft.PowerShell_profile.ps1' }
+        $targetNames = @($targetProfile, 'Psmux-Init.ps1')
+        $mark = [Text.Encoding]::UTF8.GetBytes("[ZoneTransfer]`r`nZoneId=3`r`n")
+        $oldMark = [Text.Encoding]::UTF8.GetBytes("[ZoneTransfer]`nZoneId=4`n")
+        for ($i = 0; $i -lt 2; $i++) {
+            $source = Join-Path $caseDirectory $sourceNames[$i]
+            $target = Join-Path $script:Destination $targetNames[$i]
+            [IO.File]::WriteAllText($source, "# source $i`r`n", [Text.UnicodeEncoding]::new())
+            [IO.File]::WriteAllBytes("${source}:Zone.Identifier", $mark)
+            [IO.File]::WriteAllText($target, "# ancien $i")
+            [IO.File]::WriteAllBytes("${target}:OriginalMetadata", $oldMark)
+        }
+        $markedSources = @($sourceNames | ForEach-Object { Join-Path $caseDirectory $_ })
+        Wait-MarkedFixture -Paths $markedSources
+        Set-Content -LiteralPath (Join-Path $caseDirectory 'confirmation.txt') -Value 'Y' -NoNewline
+        $options = @('--target', $Scope)
+        if ($Custom) { $options += '--profile', 'custom.ps1' }
+        if ($Force) { $options += '--force' }
+        if ($DryRun) { $options += '--dry-run' }
+        $result = Invoke-CaseInstaller $options $installer
+        if ($result.Code -eq 1) {
+            # Some endpoints deny even read access to a marked PS1. Confirm the OS denial independently.
+            foreach ($fixture in $markedSources) {
+                if ($result.Text.Contains("File is not readable: $fixture.")) {
+                    try { $null = [IO.File]::ReadAllBytes($fixture) }
+                    catch [System.UnauthorizedAccessException] {
+                        $accessError = $_
+                        @(Get-ChildItem -LiteralPath $script:Destination -Force).Count | Should -Be 2
+                        foreach ($targetName in $targetNames) {
+                            $target = Join-Path $script:Destination $targetName
+                            [IO.File]::ReadAllBytes("${target}:OriginalMetadata") | Should -Be $oldMark
+                        }
+                        Set-ItResult -Skipped -Because $accessError.Exception.Message
+                        return
+                    }
+                }
+            }
+        }
+        $result.Code | Should -Be 0 -Because $result.Text
+        $result.Text | Should -Not -Match '(?i)unblock'
+        for ($i = 0; $i -lt 2; $i++) {
+            $source = Join-Path $caseDirectory $sourceNames[$i]
+            $target = Join-Path $script:Destination $targetNames[$i]
+            [IO.File]::ReadAllBytes("${source}:Zone.Identifier") | Should -Be $mark
+            if ($DryRun) {
+                [IO.File]::ReadAllText($target) | Should -BeExactly "# ancien $i"
+                [IO.File]::ReadAllBytes("${target}:OriginalMetadata") | Should -Be $oldMark
+                @(Get-ChildItem -LiteralPath $script:Destination -Force).Count | Should -Be 2
+            }
+            else {
+                [IO.File]::ReadAllBytes($target) | Should -Be ([IO.File]::ReadAllBytes($source))
+                [IO.File]::ReadAllBytes("${target}:Zone.Identifier") | Should -Be $mark
+                $backup = Get-ChildItem -LiteralPath $script:Destination -Filter "$($targetNames[$i]).bak-*"
+                [IO.File]::ReadAllText($backup.FullName) | Should -BeExactly "# ancien $i"
+                [IO.File]::ReadAllBytes("$($backup.FullName):OriginalMetadata") | Should -Be $oldMark
+            }
+        }
+    }
+
+    It 'copie les octets et Zone.Identifier sur des profils texte inertes (<Scope>, force <Force>)' `
+        -Skip:(-not $IsWindows) -ForEach @(@{ Scope = 'Current'; Force = $false }, @{ Scope = 'All'; Force = $true }) {
+        $null = New-Item -ItemType Directory -Path $script:Destination
+        $source = Join-Path $caseDirectory 'fixture.txt'
+        $target = Join-Path $script:Destination "$Scope.txt"
+        $setup = Join-Path $caseDirectory 'interleaving.ps1'
+        @'
+$PROFILE.CurrentUserCurrentHost = Join-Path $Destination 'Current.txt'
+$PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
+'@ | Set-Content -LiteralPath $setup
+        $mark = [Text.Encoding]::ASCII.GetBytes("[ZoneTransfer]`r`nZoneId=3`r`n")
+        $oldMark = [Text.Encoding]::ASCII.GetBytes("[ZoneTransfer]`nZoneId=4`n")
+        [IO.File]::WriteAllText($source, "# source`r`n", [Text.UnicodeEncoding]::new())
+        [IO.File]::WriteAllBytes("${source}:Zone.Identifier", $mark)
+        [IO.File]::WriteAllText($target, '# ancien')
+        [IO.File]::WriteAllBytes("${target}:Zone.Identifier", $oldMark)
+        Set-Content -LiteralPath (Join-Path $caseDirectory 'confirmation.txt') -Value 'Y' -NoNewline
+        $options = @('--profile', 'fixture.txt', '--target', $Scope)
+        if ($Force) { $options += '--force' }
+        $result = Invoke-CaseInstaller $options
+        $result.Code | Should -Be 0 -Because $result.Text
+        $result.Text | Should -Not -Match '(?i)unblock'
+        [IO.File]::ReadAllBytes($target) | Should -Be ([IO.File]::ReadAllBytes($source))
+        [IO.File]::ReadAllBytes("${target}:Zone.Identifier") | Should -Be $mark
+        [IO.File]::ReadAllBytes("${source}:Zone.Identifier") | Should -Be $mark
+        $backup = Get-ChildItem -LiteralPath $script:Destination -Filter "$Scope.txt.bak-*"
+        [IO.File]::ReadAllText($backup.FullName) | Should -BeExactly '# ancien'
+        [IO.File]::ReadAllBytes("$($backup.FullName):Zone.Identifier") | Should -Be $oldMark
+    }
+
+    It 'refuse un flux Internet illisible avant toute modification' -Skip:(-not $IsWindows) {
+        $source = Join-Path $caseDirectory 'fixture.txt'
+        [IO.File]::WriteAllText($source, '# source')
+        $streamPath = "${source}:Zone.Identifier"
+        [IO.File]::WriteAllText($streamPath, "[ZoneTransfer]`r`nZoneId=3`r`n")
+        $guard = [IO.File]::Open($streamPath, 'Open', 'Read', 'None')
+        try {
+            $result = Invoke-CaseInstaller @('--profile', 'fixture.txt', '--target', 'All', '--force')
+            $result.Code | Should -Be 1
+            $result.Text | Should -Match ([regex]::Escape($streamPath))
+            $script:Destination | Should -Not -Exist
+        }
+        finally { $guard.Dispose() }
+    }
+
+    It 'sauvegarde le fichier effectivement remplacé, y compris sa modification de dernière minute' `
+        -Skip:(-not $IsWindows) {
+        $null = New-Item -ItemType Directory -Path $script:Destination
+        $target = Join-Path $script:Destination 'profile.ps1'
+        [IO.File]::WriteAllText($target, '# ancien')
+        Set-Content -LiteralPath (Join-Path $caseDirectory 'custom.ps1') -Value '# nouveau'
+        Initialize-InstallInterleaving '[System.IO.File]::Replace($stagingPath, $TargetPath, $previousPath)' {
+            [IO.File]::WriteAllText($TargetPath, '# édition concurrente')
+            [IO.File]::WriteAllBytes("${TargetPath}:Note", [byte[]](9, 0, 7))
+        }
+        $result = Invoke-CaseInstaller @('--profile', 'custom.ps1', '--target', 'All', '--force')
+        $result.Code | Should -Be 0 -Because $result.Text
+        Get-Content -LiteralPath $target | Should -BeExactly '# nouveau'
+        $backup = Get-ChildItem -LiteralPath $script:Destination -Filter 'profile.ps1.bak-*'
+        [IO.File]::ReadAllText($backup.FullName) | Should -BeExactly '# édition concurrente'
+        [IO.File]::ReadAllBytes("$($backup.FullName):Note") | Should -Be ([byte[]](9, 0, 7))
+    }
+
+    It 'préserve une cible apparue juste avant le renommage, même avec force' {
+        Set-Content -LiteralPath (Join-Path $caseDirectory 'custom.ps1') -Value '# nouveau'
+        Initialize-InstallInterleaving '[System.IO.File]::Move($stagingPath, $TargetPath)' {
+            [IO.File]::WriteAllText($TargetPath, '# édition concurrente')
+        }
+        $result = Invoke-CaseInstaller @('--profile', 'custom.ps1', '--target', 'All', '--force')
+        $result.Code | Should -Be 1 -Because $result.Text
+        $target = Join-Path $script:Destination 'profile.ps1'
+        [IO.File]::ReadAllText($target) | Should -BeExactly '# édition concurrente'
+        @(Get-ChildItem -LiteralPath $script:Destination -Force).Count | Should -Be 1
+    }
+
+    It 'conserve la sauvegarde capturée si le nom annoncé a été pris entre-temps' {
+        $null = New-Item -ItemType Directory -Path $script:Destination
+        $target = Join-Path $script:Destination 'profile.ps1'
+        [IO.File]::WriteAllText($target, '# original')
+        [IO.File]::WriteAllText((Join-Path $caseDirectory 'custom.ps1'), '# nouveau')
+        Initialize-InstallInterleaving '[System.IO.File]::Replace($stagingPath, $TargetPath, $previousPath)' {
+            [IO.File]::WriteAllText($BackupPath, '# fichier concurrent')
+        }
+        $result = Invoke-CaseInstaller @('--profile', 'custom.ps1', '--target', 'All', '--force')
+        $result.Code | Should -Be 0 -Because $result.Text
+        [IO.File]::ReadAllText($target) | Should -BeExactly '# nouveau'
+        $backups = @(Get-ChildItem -LiteralPath $script:Destination -Filter 'profile.ps1.bak-*')
+        $backups.Count | Should -Be 2
+        @($backups | ForEach-Object { [IO.File]::ReadAllText($_.FullName) } | Sort-Object) |
+            Should -BeExactly @('# fichier concurrent', '# original')
+        $original = $backups | Where-Object { [IO.File]::ReadAllText($_.FullName) -ceq '# original' }
+        $result.Text | Should -Match ('(?m)^Backup: ' + [regex]::Escape($original.FullName))
+    }
+
+    It 'restaure le compagnon depuis la sauvegarde effectivement retenue après une collision' -Skip:(-not $IsWindows) {
+        $null = New-Item -ItemType Directory -Path $script:Destination
+        $profilePath = Join-Path $script:Destination 'profile.ps1'
+        $companion = Join-Path $script:Destination 'Psmux-Init.ps1'
+        [IO.File]::WriteAllText($profilePath, '# profil')
+        [IO.File]::WriteAllText($companion, '# compagnon précédent')
+        Initialize-InstallInterleaving '[System.IO.File]::Replace($stagingPath, $TargetPath, $previousPath)' {
+            [IO.File]::WriteAllText($BackupPath, '# fichier concurrent')
+        }
+        $guard = [IO.File]::Open($profilePath, 'Open', 'Read', 'Read')
+        try { $result = Invoke-CaseInstaller @('--target', 'All', '--force', '--verbose') }
+        finally { $guard.Dispose() }
+        $result.Code | Should -Be 1
+        $result.Text | Should -Match 'Rolling back companion file'
+        $result.Text | Should -Not -Match 'Rollback failed'
+        [IO.File]::ReadAllText($profilePath) | Should -BeExactly '# profil'
+        [IO.File]::ReadAllText($companion) | Should -BeExactly '# compagnon précédent'
+        $backups = @(Get-ChildItem -LiteralPath $script:Destination -Filter 'Psmux-Init.ps1.bak-*')
+        $backups.Count | Should -Be 1
+        [IO.File]::ReadAllText($backups[0].FullName) | Should -BeExactly '# fichier concurrent'
+    }
+
+    It 'nettoie le staging si la copie de la source échoue' {
+        $null = New-Item -ItemType Directory -Path $script:Destination
+        $source = Join-Path $caseDirectory 'custom.ps1'
+        [IO.File]::WriteAllText($source, '# source')
+        Initialize-InstallInterleaving '[System.IO.File]::Copy($SourcePath, $stagingPath, $true)' {
+            [IO.File]::WriteAllText($stagingPath, '# contenu partiel')
+            [IO.File]::Move($SourcePath, "$SourcePath.moved")
+        }
+        $result = Invoke-CaseInstaller @('--profile', 'custom.ps1', '--target', 'All', '--force')
+        $result.Code | Should -Be 1
+        "$source.moved" | Should -Exist
+        @(Get-ChildItem -LiteralPath $script:Destination -Force).Count | Should -Be 0
+    }
+
+    It 'préserve le compagnon modifié au début de la restauration et son original (<Edit>)' `
+        -Skip:(-not $IsWindows) -ForEach @(@{ Edit = 'content' }, @{ Edit = 'stream' }) {
+        $null = New-Item -ItemType Directory -Path $script:Destination
+        $target = Join-Path $script:Destination 'profile.ps1'
+        $companion = Join-Path $script:Destination 'Psmux-Init.ps1'
+        [IO.File]::WriteAllText($target, '# profil')
+        [IO.File]::WriteAllText($companion, '# compagnon précédent')
+        $action = if ($Edit -eq 'content') { { [IO.File]::WriteAllText($Path, '# édition concurrente') } }
+        else { { [IO.File]::WriteAllBytes("${Path}:Note", [byte[]](5, 0, 4)) } }
+        Initialize-InstallInterleaving '[System.IO.File]::Move($Path, $recoveryPath)' $action
+        $lock = [IO.File]::Open($target, 'Open', 'Read', 'Read')
+        try { $result = Invoke-CaseInstaller @('--target', 'All', '--force') }
+        finally { $lock.Dispose() }
+        $result.Code | Should -Be 1
+        $result.Text | Should -Match 'Rollback failed'
+        $backup = Get-ChildItem -LiteralPath $script:Destination -Filter 'Psmux-Init.ps1.bak-*'
+        [IO.File]::ReadAllText($backup.FullName) | Should -BeExactly '# compagnon précédent'
+        $result.Text | Should -Match ([regex]::Escape($backup.FullName))
+        if ($Edit -eq 'content') {
+            [IO.File]::ReadAllText($companion) | Should -BeExactly '# édition concurrente'
+        }
+        else { [IO.File]::ReadAllBytes("${companion}:Note") | Should -Be ([byte[]](5, 0, 4)) }
+    }
+
+    It 'préserve une nouvelle cible entre le contrôle du compagnon capturé et la restauration' `
+        -Skip:(-not $IsWindows) {
+        $null = New-Item -ItemType Directory -Path $script:Destination
+        $target = Join-Path $script:Destination 'profile.ps1'
+        $companion = Join-Path $script:Destination 'Psmux-Init.ps1'
+        [IO.File]::WriteAllText($target, '# profil')
+        [IO.File]::WriteAllText($companion, '# compagnon précédent')
+        Initialize-InstallInterleaving '[System.IO.File]::Move($BackupPath, $Path)' {
+            [IO.File]::WriteAllText($Path, '# édition concurrente')
+        }
+        $lock = [IO.File]::Open($target, 'Open', 'Read', 'Read')
+        try { $result = Invoke-CaseInstaller @('--target', 'All', '--force') }
+        finally { $lock.Dispose() }
+        $result.Code | Should -Be 1
+        [IO.File]::ReadAllText($companion) | Should -BeExactly '# édition concurrente'
+        $backup = Get-ChildItem -LiteralPath $script:Destination -Filter 'Psmux-Init.ps1.bak-*'
+        $captured = Get-ChildItem -LiteralPath $script:Destination -Filter 'Psmux-Init.ps1.recovery-*'
+        [IO.File]::ReadAllText($backup.FullName) | Should -BeExactly '# compagnon précédent'
+        (Get-FileHash -LiteralPath $captured.FullName).Hash |
+            Should -Be (Get-FileHash -LiteralPath (Join-Path $script:RepoRoot 'tools/Initialize-PsmuxWorkspace.ps1')).Hash
+        foreach ($path in $companion, $backup.FullName, $captured.FullName) {
+            $result.Text | Should -Match ([regex]::Escape($path))
+        }
     }
 
     It 'traite le compagnon indépendamment du profil déjà en place (existant <Existing>)' -ForEach @(
@@ -193,6 +473,7 @@ Describe 'Déploiement isolé du profil' {
             $result = Invoke-CaseInstaller @('--target', 'All', '--force', '--verbose')
             $result.Code | Should -Be 1
             $result.Text | Should -Match 'Rolling back companion file'
+            $result.Text | Should -Not -Match 'Rollback failed' -Because $result.Text
         }
         finally { $lock.Dispose() }
         @(Get-ChildItem -LiteralPath $script:Destination -Force).Count | Should -Be 2
@@ -329,6 +610,7 @@ Describe 'Déploiement isolé du profil' {
             $profileLock.Dispose()
         }
         ($result -join [Environment]::NewLine) | Should -Match 'Rolling back companion file'
+        ($result -join [Environment]::NewLine) | Should -Not -Match 'Rollback failed'
         Get-Content -LiteralPath $existingProfile | Should -BeExactly '# Profil existant'
         if ($HasPreviousCompanion) {
             Get-Content -LiteralPath $existingCompanion | Should -BeExactly '# Compagnon existant'

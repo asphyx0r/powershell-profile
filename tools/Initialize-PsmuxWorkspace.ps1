@@ -14,8 +14,164 @@ codex
     └── pane 2 : shell
 #>
 
-[CmdletBinding()]
-param([hashtable] $Workspace = @{})
+[CmdletBinding(DefaultParameterSetName = 'Initialize')]
+param(
+    [Parameter(ParameterSetName = 'Initialize')]
+    [hashtable] $Workspace = @{},
+
+    [Parameter(Mandatory, ParameterSetName = 'Collect')]
+    [ValidateNotNullOrEmpty()]
+    [string] $CollectCodexCapture
+)
+
+function Assert-PsmuxCaptureAccess {
+    [CmdletBinding()]
+    param(
+        [System.Security.AccessControl.FileSystemSecurity] $Security,
+        [System.Security.Principal.SecurityIdentifier] $UserSid
+    )
+
+    $sidType = [System.Security.Principal.SecurityIdentifier]
+    if ($Security.GetOwner($sidType) -ne $UserSid) {
+        throw "Le journal PSMux doit appartenir à l'utilisateur courant."
+    }
+    $rules = $Security.GetAccessRules($true, $true, $sidType)
+    if ($rules.Count -eq 0) { throw 'La DACL du journal PSMux est absente ou vide.' }
+    foreach ($rule in $rules) {
+        if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference -ne $UserSid) {
+            throw "Le journal PSMux autorise l'accès à un autre compte."
+        }
+    }
+}
+
+function Get-PsmuxCaptureDirectory {
+    [CmdletBinding()]
+    [OutputType([System.IO.DirectoryInfo])]
+    param(
+        [string] $LiteralPath,
+        [System.Security.Principal.SecurityIdentifier] $UserSid
+    )
+
+    if ($LiteralPath -notmatch '\A[A-Za-z]:[\\/]' -or $LiteralPath.Substring(2) -match '[\x00-\x1f:"<>|?*]' -or
+        $LiteralPath -match '(?:\.| )(?:[\\/]|\z)') {
+        throw 'LogDirectory doit être un chemin absolu local Windows sans composant ambigu.'
+    }
+    $base = [System.IO.DirectoryInfo]::new($LiteralPath)
+    if ([System.IO.DriveInfo]::new($base.Root.FullName).DriveType -notin @('Fixed', 'Removable') -or
+        -not $base.Exists) {
+        throw 'LogDirectory doit être un répertoire local existant.'
+    }
+    for ($ancestor = $base; $null -ne $ancestor; $ancestor = $ancestor.Parent) {
+        if ($ancestor.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw 'LogDirectory traverse un lien ou une jonction.'
+        }
+    }
+
+    $directory = [System.IO.DirectoryInfo]::new([System.IO.Path]::Combine($base.FullName, 'psmux-codex-capture'))
+    $security = [System.Security.AccessControl.DirectorySecurity]::new()
+    $security.SetOwner($UserSid)
+    $security.SetAccessRuleProtection($true, $false)
+    $security.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+        $UserSid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'
+    ))
+    # Create applique la DACL dès la création et conserve celle d'un répertoire déjà présent.
+    [System.IO.FileSystemAclExtensions]::Create($directory, $security)
+    $directory.Refresh()
+    if ($directory.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        throw 'Le répertoire de capture est un lien ou une jonction.'
+    }
+    $actualSecurity = [System.IO.FileSystemAclExtensions]::GetAccessControl($directory)
+    if (-not $actualSecurity.AreAccessRulesProtected) {
+        throw 'Le répertoire de capture doit avoir une DACL privée protégée.'
+    }
+    Assert-PsmuxCaptureAccess -Security $actualSecurity -UserSid $UserSid
+    $directory
+}
+
+function Open-PsmuxCaptureFile {
+    [CmdletBinding()]
+    [OutputType([System.IO.FileStream])]
+    param(
+        [string] $LiteralPath,
+        [System.Security.Principal.SecurityIdentifier] $UserSid
+    )
+
+    $file = [System.IO.FileInfo]::new($LiteralPath)
+    if ($file.Exists -and (Get-Item -LiteralPath $LiteralPath -Force -ErrorAction Stop).LinkType) {
+        throw 'Les liens ne sont pas admis pour les fichiers de capture.'
+    }
+    if ($file.Attributes -ne -1 -and ($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        throw 'Les points de réanalyse ne sont pas admis pour les fichiers de capture.'
+    }
+    $security = [System.Security.AccessControl.FileSecurity]::new()
+    $security.SetOwner($UserSid)
+    $security.SetAccessRuleProtection($true, $false)
+    $security.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+        $UserSid, 'FullControl', 'Allow'
+    ))
+    $stream = [System.IO.FileSystemAclExtensions]::Create(
+        $file, 'OpenOrCreate', 'Modify', 'Read', 4096, 'None', $security
+    )
+    try {
+        $actualSecurity = [System.IO.FileSystemAclExtensions]::GetAccessControl($stream)
+        Assert-PsmuxCaptureAccess -Security $actualSecurity -UserSid $UserSid
+        if ($stream.Length -gt 5MB) { throw 'Un fichier de capture dépasse déjà 5 Mio.' }
+        $stream
+    }
+    catch {
+        $stream.Dispose()
+        throw
+    }
+}
+
+function Invoke-PsmuxCapture {
+    [CmdletBinding()]
+    param(
+        [string] $LogDirectory,
+        [System.IO.Stream] $InputStream
+    )
+
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    $current = $null
+    $archive = $null
+    try {
+        $directory = Get-PsmuxCaptureDirectory -LiteralPath $LogDirectory -UserSid $identity.User
+        $currentPath = [System.IO.Path]::Combine($directory.FullName, 'codex-capture.log')
+        $archivePath = [System.IO.Path]::Combine($directory.FullName, 'codex-capture.previous.log')
+        $current = Open-PsmuxCaptureFile -LiteralPath $currentPath -UserSid $identity.User
+        $archive = Open-PsmuxCaptureFile -LiteralPath $archivePath -UserSid $identity.User
+        if ($null -eq $InputStream) { return } # Précontrôle avant toute mutation de session.
+
+        $buffer = [byte[]]::new(65536)
+        $current.Position = $current.Length
+        while (($length = $InputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            $offset = 0
+            while ($offset -lt $length) {
+                if ($current.Position -eq 5MB) {
+                    $current.Position = 0
+                    $archive.Position = 0
+                    $current.CopyTo($archive)
+                    $archive.Flush()
+                    $current.SetLength(0)
+                }
+                $count = [Math]::Min($length - $offset, 5MB - $current.Position)
+                $current.Write($buffer, $offset, $count)
+                $offset += $count
+            }
+            $current.Flush()
+        }
+    }
+    finally {
+        if ($null -ne $archive) { $archive.Dispose() }
+        if ($null -ne $current) { $current.Dispose() }
+        $identity.Dispose()
+    }
+}
+
+if ($PSCmdlet.ParameterSetName -eq 'Collect') {
+    Invoke-PsmuxCapture -LogDirectory $CollectCodexCapture -InputStream ([Console]::OpenStandardInput()) -ErrorAction Stop
+    return
+}
 
 function Test-PsmuxInitInteractiveSession {
     [CmdletBinding()]
@@ -193,11 +349,7 @@ function Get-PsmuxInitContext {
 
         [Parameter(Mandatory)]
         [ValidateNotNullOrEmpty()]
-        [string] $GDrivePath,
-
-        [Parameter(Mandatory)]
-        [ValidateNotNullOrEmpty()]
-        [string] $LogDirectory
+        [string] $GDrivePath
     )
 
     $null = Get-PsmuxInitApplicationPath `
@@ -208,7 +360,6 @@ function Get-PsmuxInitContext {
         MainToolsPath      = $MainToolsPath
         CodexWorkspacePath = $CodexWorkspacePath
         GDrivePath         = $GDrivePath
-        LogDirectory       = $LogDirectory
     }
 
     foreach ($entry in $directories.GetEnumerator()) {
@@ -223,33 +374,12 @@ function Get-PsmuxInitContext {
     $resolvedMainToolsPath = (Resolve-Path -LiteralPath $MainToolsPath -ErrorAction Stop).ProviderPath
     $resolvedCodexWorkspacePath = (Resolve-Path -LiteralPath $CodexWorkspacePath -ErrorAction Stop).ProviderPath
     $resolvedGDrivePath = (Resolve-Path -LiteralPath $GDrivePath -ErrorAction Stop).ProviderPath
-    $resolvedLogDirectory = (Resolve-Path -LiteralPath $LogDirectory -ErrorAction Stop).ProviderPath
-
-    # Vérifier l'écriture du répertoire de journal sans conserver de fichier de test.
-    $probePath = Join-Path $resolvedLogDirectory ('.psmux-init-write-{0}.tmp' -f [guid]::NewGuid().ToString('N'))
-    $probeStream = $null
-    try {
-        $probeStream = [System.IO.File]::Open(
-            $probePath,
-            [System.IO.FileMode]::CreateNew,
-            [System.IO.FileAccess]::Write,
-            [System.IO.FileShare]::None
-        )
-    }
-    catch {
-        throw "Le répertoire de journal '$resolvedLogDirectory' n'est pas accessible en écriture : $($_.Exception.Message)"
-    }
-    finally {
-        if ($null -ne $probeStream) { $probeStream.Dispose() }
-        if ([System.IO.File]::Exists($probePath)) { [System.IO.File]::Delete($probePath) }
-    }
 
     return [pscustomobject]@{
         PsmuxExecutablePath = $psmuxExecutablePath
         MainToolsPath       = $resolvedMainToolsPath
         CodexWorkspacePath  = $resolvedCodexWorkspacePath
         GDrivePath          = $resolvedGDrivePath
-        LogPath             = Join-Path $resolvedLogDirectory 'codex.log'
     }
 }
 
@@ -327,18 +457,34 @@ function Invoke-PsmuxMainSessionSetup {
     }
 }
 
+function Get-PsmuxCaptureCommand {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)]
+        [string] $CompanionPath,
+
+        [Parameter(Mandatory)]
+        [string] $LogDirectory
+    )
+
+    # Le shell ne reçoit que des jetons Base64. Les deux chemins sont des arguments, jamais du code.
+    $bootstrap = '& $args[0] -CollectCodexCapture $args[1] -ErrorAction Stop'
+    $arguments = [System.Management.Automation.PSSerializer]::Serialize([object[]] @($CompanionPath, $LogDirectory))
+    $encoding = [Text.Encoding]::Unicode
+    $commandToken = [Convert]::ToBase64String($encoding.GetBytes($bootstrap))
+    $argumentToken = [Convert]::ToBase64String($encoding.GetBytes($arguments))
+    "pwsh -NoLogo -NoProfile -NonInteractive -EncodedArguments $argumentToken -EncodedCommand $commandToken"
+}
+
 function Invoke-PsmuxCodexSessionSetup {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
-        [pscustomobject] $Prerequisites
-    )
+        [pscustomobject] $Prerequisites,
 
-    $logStream = [System.IO.File]::Open(
-        $Prerequisites.LogPath, [System.IO.FileMode]::Append,
-        [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite
+        [string] $CaptureCommand
     )
-    $logStream.Dispose()
 
     $created = $false
     try {
@@ -373,11 +519,11 @@ function Invoke-PsmuxCodexSessionSetup {
             -ExecutablePath $Prerequisites.PsmuxExecutablePath `
             -ArgumentList @('select-pane', '-t', $shellTarget, '-T', 'shell')
 
-        $escapedLogPath = $Prerequisites.LogPath.Replace('"', '\"')
-        $pipeCommand = 'cat >> "{0}"' -f $escapedLogPath
-        $null = Invoke-PsmuxCommand `
-            -ExecutablePath $Prerequisites.PsmuxExecutablePath `
-            -ArgumentList @('pipe-pane', '-t', $agentTarget, '-o', $pipeCommand)
+        if ($CaptureCommand) {
+            $null = Invoke-PsmuxCommand `
+                -ExecutablePath $Prerequisites.PsmuxExecutablePath `
+                -ArgumentList @('pipe-pane', '-t', $agentTarget, '-o', $CaptureCommand)
+        }
 
         # Le binaire a été résolu avant toute mutation ; le nom reste portable entre shells de pane.
         $null = Invoke-PsmuxCommand `
@@ -405,7 +551,9 @@ function Invoke-PsmuxInitialization {
         [ValidateNotNullOrEmpty()]
         [string] $GDrivePath,
 
-        [ValidateNotNullOrEmpty()]
+        [ValidateScript({ $_ -is [bool] })]
+        [object] $EnableCodexCapture = $false,
+
         [string] $LogDirectory = $env:TEMP
     )
 
@@ -420,14 +568,19 @@ function Invoke-PsmuxInitialization {
             -PsmuxExecutablePath $psmuxExecutablePath `
             -MainToolsPath $MainToolsPath `
             -CodexWorkspacePath $CodexWorkspacePath `
-            -GDrivePath $GDrivePath `
-            -LogDirectory $LogDirectory
+            -GDrivePath $GDrivePath
+
+        $captureCommand = $null
+        if ($EnableCodexCapture -and -not $codexExists) {
+            $captureCommand = Get-PsmuxCaptureCommand -CompanionPath $PSCommandPath -LogDirectory $LogDirectory
+            Invoke-PsmuxCapture -LogDirectory $LogDirectory -ErrorAction Stop
+        }
 
         if (-not $mainExists) {
             Invoke-PsmuxMainSessionSetup -Prerequisites $prerequisites
         }
         if (-not $codexExists) {
-            Invoke-PsmuxCodexSessionSetup -Prerequisites $prerequisites
+            Invoke-PsmuxCodexSessionSetup -Prerequisites $prerequisites -CaptureCommand $captureCommand
         }
     }
 

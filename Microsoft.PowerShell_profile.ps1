@@ -65,33 +65,23 @@ function Test-ProfileInteractiveSession {
     return $true
 }
 
-$__profileInteractive = Test-ProfileInteractiveSession
-if (-not $__profileInteractive) {
+if (-not (Test-ProfileInteractiveSession)) {
     Remove-Item -Path Function:\Test-ProfileInteractiveSession -ErrorAction SilentlyContinue
-    Remove-Variable -Name __profileInteractive -ErrorAction SilentlyContinue
     return
-}
-
-# Strict SemVer publication version.
-# A constant cannot be changed in the current PowerShell session; after a
-# version change, open a new PowerShell session.
-if (-not (Get-Variable -Name 'PowerShellProfileVersion' -Scope Local -ErrorAction SilentlyContinue)) {
-    New-Variable -Name 'PowerShellProfileVersion' -Value '1.0.1' `
-        -Option Constant -Scope Local
 }
 
 # =============================================================================
 # 1. Initialisation
 # =============================================================================
 
-$__profileLoadTimer = [System.Diagnostics.Stopwatch]::StartNew()
-
 if ($PSVersionTable.PSVersion.Major -lt 7) {
     Write-Warning 'Ce profil est conçu pour PowerShell 7 ou une version ultérieure.'
-    Remove-Variable -Name __profileLoadTimer -ErrorAction SilentlyContinue
     return
 }
 
+
+# Le dictionnaire automatique est propre à cette invocation, même en dot-sourcing.
+$PSBoundParameters['ProfileLoadTimer'] = [System.Diagnostics.Stopwatch]::StartNew()
 
 # Les outils natifs modernes, dont WinGet, émettent leur sortie en UTF-8. Les
 # trois réglages doivent rester cohérents pour éviter un décodage CP850 des
@@ -209,23 +199,35 @@ function Invoke-ProfileWinGetCommand {
 
     $process = [System.Diagnostics.Process]::new()
     $process.StartInfo = $startInfo
+    $started = $false
     try {
-        if (-not $process.Start()) {
+        $started = $process.Start()
+        if (-not $started) {
             throw "Impossible de démarrer '$wingetPath'."
         }
         if ($Quiet) {
-            $outputTask = $process.StandardOutput.ReadToEndAsync()
-            $errorTask = $process.StandardError.ReadToEndAsync()
+            $outputTask = $process.StandardOutput.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+            $errorTask = $process.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
         }
-        $process.WaitForExit()
+        # Une attente .NET infinie empêcherait PowerShell de traiter Ctrl+C.
+        while (-not $process.WaitForExit(200)) { }
         if ($Quiet) {
-            $null = $outputTask.GetAwaiter().GetResult()
-            $null = $errorTask.GetAwaiter().GetResult()
+            $streams = [System.Threading.Tasks.Task]::WhenAll($outputTask, $errorTask)
+            while (-not $streams.Wait(200)) { }
         }
         return [int] $process.ExitCode
     }
     finally {
-        $process.Dispose()
+        try {
+            if ($started -and -not $process.HasExited) {
+                try { $process.Kill($true) }
+                catch [System.InvalidOperationException] {
+                    if (-not $process.HasExited) { throw }
+                }
+                $process.WaitForExit()
+            }
+        }
+        finally { $process.Dispose() }
     }
 }
 
@@ -662,12 +664,12 @@ function Invoke-ProfilePsmuxPackageMaintenance {
         return
     }
 
-    # APPINSTALLER_CLI_ERROR_PORTABLE_PACKAGE_IN_USE
-    if ($exitCode -eq -1978335150) {
-        throw 'WinGet signale un package psmux encore utilisé. Fermez les sessions restantes et réessayez depuis une fenêtre PowerShell extérieure à psmux.'
+    $diagnostic = if ($exitCode -eq -1978335150) {
+        "Échec de l'installation portable WinGet (0x8A150052, code $exitCode)"
     }
+    else { "WinGet a terminé (code $exitCode)" }
     throw (
-        "WinGet a terminé (code $exitCode), mais psmux.exe n'est pas à la version attendue " +
+        "$diagnostic. psmux.exe n'est pas à la version attendue " +
         "($availableVersion). Version réelle : '$currentVersion'. " +
         'Vérifiez les journaux ; utilisez -Repair uniquement après examen.'
     )
@@ -732,6 +734,20 @@ function Invoke-ProfileWinGetPackageMaintenance {
 }
 
 
+function Get-ProfileWinGetVersion {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string] $Path)
+
+    $PSNativeCommandUseErrorActionPreference = $false
+    $version = & $Path --version 2>$null | Select-Object -First 1 -Wait
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 0) { throw "winget --version a échoué (code $exitCode)." }
+    if ([string]::IsNullOrWhiteSpace($version)) { throw 'winget --version a renvoyé une version vide.' }
+    $version.Trim()
+}
+
+
 function Update-WinGetPrerequisite {
     <#
     .SYNOPSIS
@@ -761,11 +777,12 @@ function Update-WinGetPrerequisite {
 
     $previousWingetPath = Get-ProfileWinGetPath
     $previousVersion = $null
-    $PSNativeCommandUseErrorActionPreference = $false
-
     if (-not [string]::IsNullOrWhiteSpace($previousWingetPath)) {
-        $previousVersion = & $previousWingetPath --version 2>$null |
-            Select-Object -First 1
+        try { $previousVersion = Get-ProfileWinGetVersion -Path $previousWingetPath }
+        catch {
+            $probeError = $_
+            Write-Verbose "Version WinGet avant réparation indisponible : $($probeError.Exception.Message)"
+        }
     }
 
     $winGetClientModule = Get-Module -ListAvailable `
@@ -821,11 +838,10 @@ function Update-WinGetPrerequisite {
         )
     }
 
-    $currentVersion = & $currentWingetPath --version 2>$null |
-        Select-Object -First 1
+    $currentVersion = Get-ProfileWinGetVersion -Path $currentWingetPath
 
     if ($null -eq $previousVersion) {
-        Write-Verbose "WinGet a été installé ($currentVersion)."
+        Write-Verbose "WinGet est disponible ($currentVersion)."
     }
     elseif ($previousVersion -ne $currentVersion) {
         Write-Verbose (
@@ -927,21 +943,15 @@ function Update-PowerShellPrerequisites {
 # 3. Éditeur par défaut
 # =============================================================================
 
-$defaultEditor = $null
 if ([string]::IsNullOrWhiteSpace($env:EDITOR)) {
-    $codeCommand = Get-Command -Name 'code' -CommandType Application -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-    if ($null -ne $codeCommand) { $defaultEditor = 'code --wait' }
-    elseif ($IsWindows) { $defaultEditor = 'notepad.exe' }
-    if ($defaultEditor) { $env:EDITOR = $defaultEditor }
+    if (Get-Command -Name 'code' -CommandType Application -ErrorAction SilentlyContinue) {
+        $env:EDITOR = 'code --wait'
+    }
+    elseif ($IsWindows) { $env:EDITOR = 'notepad.exe' }
 }
 if ([string]::IsNullOrWhiteSpace($env:VISUAL) -and -not [string]::IsNullOrWhiteSpace($env:EDITOR)) {
     $env:VISUAL = $env:EDITOR
 }
-# Ne retirer que les variables réellement créées : une absence n'est pas une erreur.
-Get-Variable -Scope Local |
-    Where-Object { $_.Name -in @('codeCommand', 'defaultEditor') } |
-    Remove-Variable -Scope Local
 
 
 # =============================================================================
@@ -949,11 +959,9 @@ Get-Variable -Scope Local |
 # =============================================================================
 
 if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) {
-    $markdownColor = $PSStyle.Foreground.BrightYellow
-
-    $PSStyle.FileInfo.Extension['.md']       = $markdownColor
-    $PSStyle.FileInfo.Extension['.markdown'] = $markdownColor
-    $PSStyle.FileInfo.Extension['.mdx']      = $markdownColor
+    $PSStyle.FileInfo.Extension['.md']       = $PSStyle.Foreground.BrightYellow
+    $PSStyle.FileInfo.Extension['.markdown'] = $PSStyle.Foreground.BrightYellow
+    $PSStyle.FileInfo.Extension['.mdx']      = $PSStyle.Foreground.BrightYellow
 
     $PSStyle.FileInfo.Extension['.yaml']     = $PSStyle.Foreground.Yellow
     $PSStyle.FileInfo.Extension['.yml']      = $PSStyle.Foreground.Yellow
@@ -965,9 +973,6 @@ if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) {
 
     $PSStyle.FileInfo.Extension['.sh']       = $PSStyle.Foreground.BrightBlue
     $PSStyle.FileInfo.Extension['.bat']      = $PSStyle.Foreground.BrightBlue
-
-
-    Remove-Variable -Name markdownColor -ErrorAction SilentlyContinue
 }
 
 
@@ -975,21 +980,15 @@ if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) {
 # 5. PSReadLine
 # =============================================================================
 
-if ($__profileInteractive) {
-    $psReadLineModule = Get-Module -Name PSReadLine | Select-Object -First 1
-    $psReadLineAlreadyLoaded = ($null -ne $psReadLineModule)
-    if (-not $psReadLineAlreadyLoaded) {
-        $psReadLineModule = Get-Module -ListAvailable -Name PSReadLine |
+try {
+    if (-not (Get-Module -Name PSReadLine)) {
+        Get-Module -ListAvailable -Name PSReadLine |
             Sort-Object -Property Version -Descending |
-            Select-Object -First 1
+            Select-Object -First 1 |
+            ForEach-Object { Import-Module -Name $_.Path -Scope Local -ErrorAction Stop }
     }
-
-    if ($null -ne $psReadLineModule) {
-        try {
-            if (-not $psReadLineAlreadyLoaded) {
-                Import-Module -Name $psReadLineModule.Path -ErrorAction Stop
-            }
-
+    if (Get-Module -Name PSReadLine) {
+        & {
             $setOptionCommand = Get-Command -Name Set-PSReadLineOption -ErrorAction Stop
             $psReadLineOptions = @{
                 EditMode                      = 'Windows'
@@ -1028,18 +1027,10 @@ if ($__profileInteractive) {
             # Variante facultative :
             # Set-PSReadLineKeyHandler -Key Tab -Function MenuComplete
         }
-        catch {
-            Write-Warning "Configuration de PSReadLine ignorée : $($_.Exception.Message)"
-        }
     }
-
-    # Certains temporaires n'existent pas si le module est absent ou l'import échoue.
-    Get-Variable -Scope Local |
-        Where-Object { $_.Name -in @(
-            'psReadLineModule', 'psReadLineAlreadyLoaded', 'configurePredictions',
-            'setOptionCommand', 'psReadLineOptions', 'supportsVirtualTerminal'
-        ) } |
-        Remove-Variable -Scope Local
+}
+catch {
+    Write-Warning "Configuration de PSReadLine ignorée : $($_.Exception.Message)"
 }
 
 
@@ -1129,8 +1120,16 @@ namespace PowerShellProfile
     [PowerShellProfile.ShellAdminStatus]::GetCurrent()
 }
 
-Write-Information -MessageData ('{0} v{1}' -f (Split-Path -Leaf $PSCommandPath), $PowerShellProfileVersion) `
-    -InformationAction Continue
+& {
+    $version = '1.0.1'
+    $publishedVersion = Get-Variable -Name PowerShellProfileVersion -Scope 1 -ErrorAction Ignore
+    # Une constante laissée par un ancien profil ne peut être remplacée dans cette session.
+    if ($null -eq $publishedVersion -or $publishedVersion.Options -eq 'ReadOnly') {
+        New-Variable -Name PowerShellProfileVersion -Value $version -Option ReadOnly -Scope 1 -Force
+    }
+    Write-Information -MessageData ('{0} v{1}' -f (Split-Path -Leaf $PSCommandPath), $version) `
+        -InformationAction Continue
+}
 
 if ($IsWindows) {
     & {
@@ -1207,14 +1206,17 @@ function Import-PowerShellProfile {
     if ($MyInvocation.InvocationName -ne '.') {
         throw 'Rechargement refusé sans dot-sourcing. Exécutez : . Import-PowerShellProfile (point suivi d''une espace).'
     }
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-        throw "Le profil '$Path' n'existe pas."
-    }
-    if (-not (Test-PowerShellProfile -Path $Path -IncludeLocal -ErrorAction Stop)) {
-        throw 'Rechargement annulé : syntaxe invalide dans le profil principal ou local.'
-    }
-
-    . $Path
+    . (& {
+        param($requestedPath)
+        $file = Get-Item -LiteralPath $requestedPath -Force -ErrorAction Ignore
+        if ($file -isnot [System.IO.FileInfo]) {
+            throw "Le profil '$requestedPath' n'existe pas ou ne désigne pas un fichier."
+        }
+        if (-not (Test-PowerShellProfile -Path $file.FullName -IncludeLocal -ErrorAction Stop)) {
+            throw 'Rechargement annulé : syntaxe invalide dans le profil principal ou local.'
+        }
+        $file.FullName
+    } $Path)
 }
 
 
@@ -1236,12 +1238,13 @@ function Test-PowerShellProfile {
         [switch] $IncludeLocal
     )
 
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-        Write-Error "Le fichier '$Path' n'existe pas."
+    $profileFile = Get-Item -LiteralPath $Path -Force -ErrorAction Ignore
+    if ($profileFile -isnot [System.IO.FileInfo]) {
+        Write-Error "Le profil '$Path' n'existe pas ou ne désigne pas un fichier."
         return $false
     }
 
-    $files = @((Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath)
+    $files = @($profileFile.FullName)
     if ($IncludeLocal) {
         $localPath = Join-Path -Path (Split-Path -Path $files[0] -Parent) `
             -ChildPath 'Microsoft.PowerShell_profile.local.ps1'
@@ -1271,7 +1274,7 @@ function Test-PowerShellProfile {
 # 7. Modules facultatifs
 # =============================================================================
 
-$profileModules = @(
+@(
     'posh-git'
 
     # Facultatif : activer seulement si la navigation 'z' est utile.
@@ -1281,29 +1284,14 @@ $profileModules = @(
     # Attention : Terminal-Icons peut modifier le rendu et les couleurs de
     # Get-ChildItem, y compris celles définies via $PSStyle.FileInfo.
     # 'Terminal-Icons'
-)
-
-if ($__profileInteractive) {
-    foreach ($moduleName in $profileModules) {
-        if (Get-Module -Name $moduleName) { continue }
-        if (Get-Module -ListAvailable -Name $moduleName) {
-            try {
-                Import-Module -Name $moduleName -ErrorAction Stop
-            }
-            catch {
-                Write-Warning (
-                    "Impossible de charger le module '$moduleName' : " +
-                    $_.Exception.Message
-                )
-            }
+) | ForEach-Object {
+    if (-not (Get-Module -Name $_) -and (Get-Module -ListAvailable -Name $_)) {
+        try { Import-Module -Name $_ -Scope Local -ErrorAction Stop }
+        catch {
+            Write-Warning "Impossible de charger le module facultatif : $($_.Exception.Message)"
         }
     }
 }
-
-# moduleName n'est créé que si la boucle interactive a été parcourue.
-Get-Variable -Scope Local |
-    Where-Object { $_.Name -in @('profileModules', 'moduleName') } |
-    Remove-Variable -Scope Local
 
 
 # =============================================================================
@@ -1354,41 +1342,34 @@ function Start-PsmuxWorkspace {
 # Ce fichier permet de séparer les réglages propres à une machine du profil
 # principal. Il peut être exclu d'un dépôt Git.
 $PsmuxWorkspace = $null
-$localProfilePath = Join-Path -Path $PSScriptRoot -ChildPath 'Microsoft.PowerShell_profile.local.ps1'
-
-if (Test-Path -LiteralPath $localProfilePath -PathType Leaf) {
+if (Test-Path -LiteralPath "$PSScriptRoot/Microsoft.PowerShell_profile.local.ps1" -PathType Leaf) {
     try {
-        . $localProfilePath
+        . "$PSScriptRoot/Microsoft.PowerShell_profile.local.ps1"
     }
     catch {
         Write-Warning (
-            "Impossible de charger le profil local '$localProfilePath' : " +
+            "Impossible de charger le profil local '$PSScriptRoot/Microsoft.PowerShell_profile.local.ps1' : " +
             $_.Exception.Message
         )
     }
 }
-
-Remove-Variable -Name localProfilePath -ErrorAction SilentlyContinue
-
 
 # =============================================================================
 # 10. Diagnostic du temps de chargement
 # =============================================================================
 
 # Mesure uniquement ce fichier (local compris), pas le démarrage complet du terminal.
-$__profileLoadTimer.Stop()
+$PSBoundParameters['ProfileLoadTimer'].Stop()
 
 if ($env:POWERSHELL_PROFILE_DEBUG -eq '1') {
     Write-Information -MessageData (
         'Profil PowerShell chargé en {0:N0} ms.' -f
-        $__profileLoadTimer.Elapsed.TotalMilliseconds
+        $PSBoundParameters['ProfileLoadTimer'].Elapsed.TotalMilliseconds
     ) -InformationAction Continue
 }
 
 # Démarrer automatiquement le workspace psmux uniquement depuis
 # un shell interactif extérieur à psmux.
-if ($__profileInteractive -and -not $env:TMUX) {
+if (-not $env:TMUX) {
     Start-PsmuxWorkspace
 }
-
-Remove-Variable -Name __profileLoadTimer, __profileInteractive -ErrorAction SilentlyContinue

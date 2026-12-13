@@ -2,15 +2,16 @@ param(
     [string] $ProfilePath = (Join-Path (Split-Path $PSScriptRoot -Parent) 'Microsoft.PowerShell_profile.ps1')
 )
 
+if (-not (Test-Path -LiteralPath $ProfilePath -PathType Leaf)) { throw "Profil de test introuvable : $ProfilePath" }
+
 BeforeAll {
     $script:ProfilePathUnderTest = (Resolve-Path -LiteralPath $ProfilePath).ProviderPath
-    $script:ProfileSource = Get-Content -LiteralPath $script:ProfilePathUnderTest -Raw
     $tokens = $null
     $parseErrors = $null
     $script:ProfileAst = [System.Management.Automation.Language.Parser]::ParseFile(
         $script:ProfilePathUnderTest, [ref] $tokens, [ref] $parseErrors
     )
-    if ($parseErrors.Count -gt 0) { throw "Le profil contient $($parseErrors.Count) erreur(s) de syntaxe." }
+    if ($parseErrors.Count -gt 0) { throw "Profil invalide : $($parseErrors.Message -join ', ')" }
 
     # Charger uniquement les définitions : ni initialisation interactive, ni fichier local.
     $definitions = $script:ProfileAst.FindAll({
@@ -26,26 +27,42 @@ Describe 'Rechargement dans la portée appelante' {
     BeforeEach {
         $caseDirectory = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         $null = New-Item -ItemType Directory -Path $caseDirectory
-        $caseProfile = Join-Path $caseDirectory 'Microsoft.PowerShell_profile.ps1'
-        Set-Content -LiteralPath $caseProfile -Value "function Get-ReloadProbe { 'nouveau' }" -Encoding utf8
+        $script:CaseProfile = Join-Path $caseDirectory 'Microsoft.PowerShell_profile.ps1'
+        Set-Content -LiteralPath $script:CaseProfile -Value "function Get-ReloadProbe { 'nouveau' }" -Encoding utf8
     }
 
     It 'refuse un appel ordinaire qui ne pourrait pas persister les définitions' {
-        { Import-PowerShellProfile -Path $caseProfile } | Should -Throw '*dot-sourcing*'
+        { Import-PowerShellProfile -Path $script:CaseProfile } | Should -Throw '*dot-sourcing*'
     }
 
     It 'remplace effectivement une fonction avec . Import-PowerShellProfile' {
         function Get-ReloadProbe { 'ancien' }
-        . Import-PowerShellProfile -Path $caseProfile
+        . Import-PowerShellProfile -Path $script:CaseProfile
         Get-ReloadProbe | Should -Be 'nouveau'
+    }
+
+    It 'charge le fichier validé malgré une commande homonyme (chemin <Form>)' -ForEach @(
+        @{ Form = 'Microsoft.PowerShell_profile.ps1' }
+        @{ Form = './Microsoft.PowerShell_profile.ps1' }
+        @{ Form = 'absolu' }
+    ) {
+        Push-Location -LiteralPath $caseDirectory
+        try {
+            Set-Alias -Name 'Microsoft.PowerShell_profile.ps1' -Value Get-Date -Scope Local
+            (Get-Command 'Microsoft.PowerShell_profile.ps1').CommandType | Should -Be Alias
+            $requestedPath = if ($Form -eq 'absolu') { $script:CaseProfile } else { $Form }
+            . Import-PowerShellProfile -Path $requestedPath
+            Get-ReloadProbe | Should -Be 'nouveau'
+        }
+        finally { Pop-Location }
     }
 
     It 'conserve également les définitions du fichier local dans la portée appelante' {
         Set-Content -LiteralPath (Join-Path $caseDirectory 'Microsoft.PowerShell_profile.local.ps1') `
             -Value "function Get-LocalReloadProbe { 'local' }" -Encoding utf8
         # Le profil de production charge lui-même le local. La fixture reproduit ce contrat.
-        Add-Content -LiteralPath $caseProfile -Value '. (Join-Path $PSScriptRoot ''Microsoft.PowerShell_profile.local.ps1'')'
-        . Import-PowerShellProfile -Path $caseProfile
+        Add-Content -LiteralPath $script:CaseProfile -Value '. (Join-Path $PSScriptRoot ''Microsoft.PowerShell_profile.local.ps1'')'
+        . Import-PowerShellProfile -Path $script:CaseProfile
         Get-LocalReloadProbe | Should -Be 'local'
     }
 
@@ -55,15 +72,15 @@ Describe 'Rechargement dans la portée appelante' {
 
     It 'valide le fichier local avant toute exécution du principal' {
         $reloadMarker = 'intact'
-        Set-Content -LiteralPath $caseProfile -Value '$reloadMarker = ''modifié'''
+        Set-Content -LiteralPath $script:CaseProfile -Value '$reloadMarker = ''modifié'''
         Set-Content -LiteralPath (Join-Path $caseDirectory 'Microsoft.PowerShell_profile.local.ps1') -Value 'function Broken {'
-        { . Import-PowerShellProfile -Path $caseProfile } | Should -Throw
+        { . Import-PowerShellProfile -Path $script:CaseProfile } | Should -Throw
         $reloadMarker | Should -Be 'intact'
     }
 
     It 'reste idempotent pour les définitions répétées' {
-        . Import-PowerShellProfile -Path $caseProfile
-        . Import-PowerShellProfile -Path $caseProfile
+        . Import-PowerShellProfile -Path $script:CaseProfile
+        . Import-PowerShellProfile -Path $script:CaseProfile
         Get-ReloadProbe | Should -Be 'nouveau'
     }
 }
@@ -72,29 +89,29 @@ Describe 'Contrôle syntaxique sans exécution' {
     BeforeEach {
         $caseDirectory = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         $null = New-Item -ItemType Directory -Path $caseDirectory
-        $caseProfile = Join-Path $caseDirectory 'Microsoft.PowerShell_profile.ps1'
+        $script:CaseProfile = Join-Path $caseDirectory 'Microsoft.PowerShell_profile.ps1'
     }
 
     It 'accepte un fichier valide sans exécuter son contenu' {
-        Set-Content -LiteralPath $caseProfile -Value 'throw ''NE DOIT PAS ETRE EXECUTE'''
-        Test-PowerShellProfile -Path $caseProfile | Should -BeTrue
+        Set-Content -LiteralPath $script:CaseProfile -Value 'throw ''NE DOIT PAS ETRE EXECUTE'''
+        Test-PowerShellProfile -Path $script:CaseProfile | Should -BeTrue
     }
 
     It 'retourne false pour une syntaxe invalide' {
-        Set-Content -LiteralPath $caseProfile -Value 'function Broken {'
-        Test-PowerShellProfile -Path $caseProfile -ErrorAction SilentlyContinue | Should -BeFalse
+        Set-Content -LiteralPath $script:CaseProfile -Value 'function Broken {'
+        Test-PowerShellProfile -Path $script:CaseProfile -ErrorAction SilentlyContinue | Should -BeFalse
     }
 
     It 'inclut le local uniquement sur demande explicite' {
-        Set-Content -LiteralPath $caseProfile -Value '$x = 1'
+        Set-Content -LiteralPath $script:CaseProfile -Value '$x = 1'
         Set-Content -LiteralPath (Join-Path $caseDirectory 'Microsoft.PowerShell_profile.local.ps1') -Value 'function Broken {'
-        Test-PowerShellProfile -Path $caseProfile | Should -BeTrue
-        Test-PowerShellProfile -Path $caseProfile -IncludeLocal -ErrorAction SilentlyContinue | Should -BeFalse
+        Test-PowerShellProfile -Path $script:CaseProfile | Should -BeTrue
+        Test-PowerShellProfile -Path $script:CaseProfile -IncludeLocal -ErrorAction SilentlyContinue | Should -BeFalse
     }
 
     It 'accepte un fichier local absent' {
-        Set-Content -LiteralPath $caseProfile -Value '$x = 1'
-        Test-PowerShellProfile -Path $caseProfile -IncludeLocal | Should -BeTrue
+        Set-Content -LiteralPath $script:CaseProfile -Value '$x = 1'
+        Test-PowerShellProfile -Path $script:CaseProfile -IncludeLocal | Should -BeTrue
     }
 }
 
@@ -276,6 +293,12 @@ Describe 'Décisions de maintenance psmux' {
         { Invoke-ProfilePsmuxPackageMaintenance -Confirm:$false } | Should -Throw '*version attendue*'
     }
 
+    It 'rapporte le code WinGet 0x8A150052 et la version observée sans présumer un verrou' {
+        Mock Invoke-ProfileWinGetCommand { -1978335150 }
+        { Invoke-ProfilePsmuxPackageMaintenance -Confirm:$false } |
+            Should -Throw '*installation portable*0x8A150052*-1978335150*version attendue*1.2.3*1.2.2*'
+    }
+
     It 'accepte une version cible effectivement obtenue malgré un code WinGet non nul' {
         Mock Invoke-ProfileWinGetCommand { $script:ActualVersion = $script:TargetVersion; 1 }
         { Invoke-ProfilePsmuxPackageMaintenance -Confirm:$false -WarningAction SilentlyContinue } | Should -Not -Throw
@@ -318,6 +341,37 @@ Describe 'Points d''entrée de maintenance' {
     }
 }
 
+Describe 'Vérification de la version WinGet après réparation' -Skip:(-not $IsWindows) {
+    BeforeEach {
+        $script:VersionProbe = Join-Path $TestDrive 'version probe.cmd'
+        function Test-FixtureRepair {
+            [CmdletBinding()]
+            param([switch] $Force, [switch] $Latest)
+            if (-not ($Force -and $Latest)) { throw 'Paramètres de réparation inattendus.' }
+        }
+        $script:RepairProbe = Get-Command -Name Test-FixtureRepair
+        Mock Get-Command { $script:RepairProbe } -ParameterFilter { $Name -eq 'Repair-WinGetPackageManager' }
+        Mock Get-Module { $null } -ParameterFilter { $Name -eq 'Microsoft.WinGet.Client' }
+        Mock Get-ProfileWinGetPath { $script:VersionProbe }
+    }
+
+    It 'refuse une sortie de version suivie du code natif 17' {
+        Set-Content -LiteralPath $script:VersionProbe -Value @('@echo off', 'echo v1.2.3', 'exit /b 17') -Encoding ascii
+        { Update-WinGetPrerequisite -Confirm:$false } | Should -Throw '*--version*code 17*'
+    }
+
+    It 'refuse un code zéro accompagné d''une sortie vide' {
+        Set-Content -LiteralPath $script:VersionProbe -Value @('@echo off', 'exit /b 0') -Encoding ascii
+        { Update-WinGetPrerequisite -Confirm:$false } | Should -Throw '*--version*version vide*'
+    }
+
+    It 'confirme la version retournée avec un code zéro' {
+        Set-Content -LiteralPath $script:VersionProbe -Value @('@echo off', 'echo v1.2.3', 'exit /b 0') -Encoding ascii
+        $messages = @(Update-WinGetPrerequisite -Confirm:$false -Verbose 4>&1)
+        $messages[-1].Message | Should -Match 'déjà à jour \(v1\.2\.3\)'
+    }
+}
+
 Describe 'Frontières des arguments natifs' {
     BeforeEach {
         $script:PwshExecutable = (Get-Process -Id $PID).Path
@@ -327,7 +381,7 @@ Describe 'Frontières des arguments natifs' {
         $nativeCaseDirectory = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         $null = New-Item -ItemType Directory -Path $nativeCaseDirectory -ErrorAction Stop
         $nativeProbe = Join-Path $nativeCaseDirectory 'native probe.ps1'
-        $nativeOutput = Join-Path $nativeCaseDirectory 'arguments.json'
+        $script:NativeOutput = Join-Path $nativeCaseDirectory 'arguments.json'
         @'
 param([string] $OutputFile)
 [System.IO.File]::WriteAllText($OutputFile, (ConvertTo-Json -InputObject @($args) -Compress))
@@ -343,19 +397,19 @@ exit 23
     It 'préserve espaces, guillemets, accents, chaîne vide et antislash final en mode silencieux' {
         $expected = @('avec espaces', 'dit "bonjour"', 'été', '', 'C:\avec espace\')
         $exitCode = Invoke-ProfileWinGetCommand -Quiet -Confirm:$false -ArgumentList (
-            @('-NoProfile', '-NonInteractive', '-File', $nativeProbe, $nativeOutput) + $expected
+            @('-NoProfile', '-NonInteractive', '-File', $nativeProbe, $script:NativeOutput) + $expected
         )
         $exitCode | Should -Be 23
-        @(Get-Content -LiteralPath $nativeOutput -Raw | ConvertFrom-Json) | Should -Be $expected
+        @(Get-Content -LiteralPath $script:NativeOutput -Raw | ConvertFrom-Json) | Should -Be $expected
     }
 
     It 'conserve les mêmes frontières d''arguments en mode visible' {
         $expected = @('avec espaces', 'dit "bonjour"', 'été', '', 'C:\avec espace\')
         $exitCode = Invoke-ProfileWinGetCommand -Confirm:$false -ArgumentList (
-            @('-NoProfile', '-NonInteractive', '-File', $nativeProbe, $nativeOutput) + $expected
+            @('-NoProfile', '-NonInteractive', '-File', $nativeProbe, $script:NativeOutput) + $expected
         )
         $exitCode | Should -Be 23
-        @(Get-Content -LiteralPath $nativeOutput -Raw | ConvertFrom-Json) | Should -Be $expected
+        @(Get-Content -LiteralPath $script:NativeOutput -Raw | ConvertFrom-Json) | Should -Be $expected
     }
 
     It 'refuse une liste nulle avant toute recherche ou exécution native' {
@@ -371,10 +425,50 @@ exit 23
     It 'préserve des arguments vides consécutifs en début et fin de liste' {
         $expected = @('', '', 'milieu', '', '')
         $exitCode = Invoke-ProfileWinGetCommand -Quiet -Confirm:$false -ArgumentList (
-            @('-NoProfile', '-NonInteractive', '-File', $nativeProbe, $nativeOutput) + $expected
+            @('-NoProfile', '-NonInteractive', '-File', $nativeProbe, $script:NativeOutput) + $expected
         )
         $exitCode | Should -Be 23
-        @(Get-Content -LiteralPath $nativeOutput -Raw | ConvertFrom-Json) | Should -Be $expected
+        @(Get-Content -LiteralPath $script:NativeOutput -Raw | ConvertFrom-Json) | Should -Be $expected
+    }
+
+    It 'termine le processus silencieux bloqué lorsque le pipeline est annulé' {
+        $blockingProbe = Join-Path $nativeCaseDirectory 'blocking probe.ps1'
+        @'
+param($ReadyFile)
+[System.IO.File]::WriteAllText("$ReadyFile.tmp", [string] $PID)
+[System.IO.File]::Move("$ReadyFile.tmp", $ReadyFile)
+Start-Sleep -Seconds 30
+'@ | Set-Content -LiteralPath $blockingProbe -Encoding utf8
+        $shell = [powershell]::Create()
+        $child = $null
+        try {
+            $null = $shell.AddScript((Get-Command -Name Invoke-ProfileWinGetCommand).ScriptBlock.Ast.Parent.Extent.Text)
+            $null = $shell.AddStatement().AddScript({
+                param($probe, $readyFile)
+                function Get-ProfileWinGetPath { (Get-Process -Id $PID).Path }
+                Invoke-ProfileWinGetCommand -Quiet -Confirm:$false -ArgumentList @(
+                    '-NoProfile', '-NonInteractive', '-File', $probe, $readyFile
+                )
+            }).AddArgument($blockingProbe).AddArgument($script:NativeOutput)
+            $execution = $shell.BeginInvoke()
+            $deadline = [Diagnostics.Stopwatch]::StartNew()
+            while (-not [IO.File]::Exists($script:NativeOutput) -and -not $execution.IsCompleted -and
+                $deadline.Elapsed.TotalSeconds -lt 15) {
+                Start-Sleep -Milliseconds 50
+            }
+            $child = [Diagnostics.Process]::GetProcessById([int] (Get-Content -LiteralPath $script:NativeOutput -ErrorAction Stop))
+            $stop = $shell.BeginStop($null, $null)
+            $stop.AsyncWaitHandle.WaitOne(5000) | Should -BeTrue
+            $shell.EndStop($stop)
+            $child.WaitForExit(2000) | Should -BeTrue
+        }
+        finally {
+            if ($null -ne $child) {
+                if (-not $child.HasExited) { $child.Kill() }
+                $child.Dispose()
+            }
+            $shell.Dispose()
+        }
     }
 
     It 'draine simultanément stdout et stderr volumineux sans bloquer' {
@@ -411,6 +505,7 @@ Describe 'Chargement isolé et non-régression' {
                     $env:EDITOR = 'éditeur préexistant'
                     $env:VISUAL = 'éditeur visuel préexistant'
                     $env:POWERSHELL_PROFILE_SKIP_INTERACTIVE = '1'
+                    $__profileInteractive = 'valeur appelante'
                     $beforeErrorPreference = $ErrorActionPreference
                     for ($loadIndex = 0; $loadIndex -lt $loadCount; $loadIndex++) {
                         . $path
@@ -429,6 +524,7 @@ Describe 'Chargement isolé et non-régression' {
                         ProfileVersionPresent = ($null -ne $ExecutionContext.SessionState.PSVariable.Get('PowerShellProfileVersion'))
                         GuardFunctionPresent = (Test-Path -LiteralPath Function:\Test-ProfileInteractiveSession)
                         ShellAdminCommandPresent = (Test-Path -LiteralPath Function:\Get-ShellAdminStatus)
+                        GuardValue = $__profileInteractive
                         TimerRemoved = ($null -eq $ExecutionContext.SessionState.PSVariable.Get('__profileLoadTimer'))
                         ProfileErrorDetails = $profileErrorDetails
                     }
@@ -459,6 +555,7 @@ Describe 'Chargement isolé et non-régression' {
             $result[0].ProfileVersionPresent | Should -BeFalse
             $result[0].GuardFunctionPresent | Should -BeFalse
             $result[0].ShellAdminCommandPresent | Should -BeFalse
+            $result[0].GuardValue | Should -BeExactly 'valeur appelante'
             $result[0].TimerRemoved | Should -BeTrue
         }
         finally { $shell.Dispose() }
@@ -478,193 +575,173 @@ Describe 'Chargement isolé et non-régression' {
         @($rootCommands).Count | Should -Be 0
     }
 
-    It 'conserve posh-git actif et ZLocation/Terminal-Icons facultatifs' {
-        $script:ProfileSource | Should -Match "(?m)^\s*'posh-git'\s*$"
-        $script:ProfileSource | Should -Match "(?m)^\s*#\s*'ZLocation'"
-        $script:ProfileSource | Should -Match "(?m)^\s*#\s*'Terminal-Icons'"
-    }
 }
 
-Describe 'Démarrage automatique de psmux' {
+Describe 'Démarrage du profil interactif complet' {
     BeforeEach {
-        $profileSection = $script:ProfileSource.IndexOf('# 8. Sessions psmux')
-        $startup = Join-Path $TestDrive 'profile-startup.ps1'
-        Set-Content -LiteralPath $startup -Value (
-            '$__profileInteractive = $true' + [Environment]::NewLine +
-            '$__profileLoadTimer = [System.Diagnostics.Stopwatch]::StartNew()' + [Environment]::NewLine +
-            $script:ProfileSource.Substring($profileSection)
-        )
-        $companion = Join-Path $TestDrive 'Psmux-Init.ps1'
-        $localProfile = Join-Path $TestDrive 'Microsoft.PowerShell_profile.local.ps1'
-        $savedTmux = $env:TMUX
-        $env:TMUX = $null
-        Mock Get-Command { [pscustomobject]@{ Name = 'psmux' } } -ParameterFilter { $Name -eq 'psmux' }
-        Mock Test-ProfileInsidePsmux { $false }
+        $caseDirectory = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $caseDirectory
+        $fixtureProfile = Join-Path $caseDirectory 'Microsoft.PowerShell_profile.ps1'
+        Copy-Item -LiteralPath $script:ProfilePathUnderTest -Destination $fixtureProfile
+        $script:FixtureLocalProfile = Join-Path $caseDirectory 'Microsoft.PowerShell_profile.local.ps1'
+        $script:FixtureCompanion = Join-Path $caseDirectory 'Psmux-Init.ps1'
+        $shell = [powershell]::Create()
+        $shell.Runspace.SessionStateProxy.SetVariable('fixtureProfile', $fixtureProfile)
+        $shell.Runspace.SessionStateProxy.SetVariable('moduleQueries', [Collections.Generic.List[string]]::new())
+        $shell.Runspace.SessionStateProxy.SetVariable('admin', $false)
+        $shell.Runspace.SessionStateProxy.SetVariable('elevated', $false)
+        $savedEnvironment = @{}
+        foreach ($name in @('TMUX', 'PSMUX_ACTIVE', 'PSMUX_SESSION', 'POWERSHELL_PROFILE_DEBUG', 'EDITOR', 'VISUAL', 'PSModulePath')) {
+            $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
+        }
+        $env:TMUX = $env:PSMUX_ACTIVE = $env:PSMUX_SESSION = $env:POWERSHELL_PROFILE_DEBUG = $null
+        $env:EDITOR = $env:VISUAL = 'éditeur de test'
+        # Seuls les modules factices et les modules fournis par PowerShell sont visibles.
+        $env:PSModulePath = $caseDirectory + [IO.Path]::PathSeparator + (Join-Path $PSHOME 'Modules')
+        $null = $shell.AddScript({
+            $ErrorActionPreference = 'Stop'
+            function Test-FixtureInteractive { $true }
+            function Get-FixtureAdminStatus { [pscustomobject]@{ AccountAdmin = $admin; IsShellElevated = $elevated } }
+            function Initialize-FixtureEncoding { }
+            function psmux { throw 'Exécution de psmux inattendue.' }
+            Set-Alias -Name Test-ProfileInteractiveSession -Value Test-FixtureInteractive
+            Set-Alias -Name Get-ShellAdminStatus -Value Get-FixtureAdminStatus
+            Set-Alias -Name Initialize-ProfileEncoding -Value Initialize-FixtureEncoding
+            function Get-FixtureModule {
+                [CmdletBinding()]
+                param([string] $Name, [switch] $ListAvailable)
+                $moduleQueries.Add("$Name/$ListAvailable")
+                if ($ListAvailable) {
+                    $fixtureDirectory = Split-Path -Parent $fixtureProfile
+                    Microsoft.PowerShell.Core\Get-Module @PSBoundParameters | Where-Object {
+                        (Split-Path -Parent $_.ModuleBase) -eq $fixtureDirectory
+                    }
+                }
+                else { Microsoft.PowerShell.Core\Get-Module @PSBoundParameters }
+            }
+            Set-Alias -Name Get-Module -Value Get-FixtureModule
+        }).Invoke()
+        $shell.Commands.Clear()
     }
 
     AfterEach {
-        $env:TMUX = $savedTmux
-        Remove-Item -LiteralPath $localProfile -ErrorAction SilentlyContinue
+        $shell.Dispose()
+        foreach ($name in $savedEnvironment.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name])
+        }
+    }
+
+    It 'conserve les variables homonymes et les définitions du profil local après deux chargements' {
+        Set-Content -LiteralPath $script:FixtureLocalProfile -Value "function Get-LocalSetting { 'personnel' }"
+        $null = $shell.AddScript({
+            $names = @(
+                'codeCommand', 'defaultEditor', 'markdownColor', 'profileModules', 'moduleName', 'localProfilePath',
+                '__profileInteractive', '__profileLoadTimer', 'psReadLineModule', 'psReadLineAlreadyLoaded',
+                'configurePredictions', 'setOptionCommand', 'psReadLineOptions', 'supportsVirtualTerminal'
+            )
+            foreach ($name in $names) { New-Variable -Name $name -Value $name -Option ReadOnly }
+            . $fixtureProfile
+            . Import-PowerShellProfile -Path $fixtureProfile
+            foreach ($name in $names) {
+                if ((Get-Variable -Name $name -ValueOnly) -ne $name) { throw "Variable modifiée : $name" }
+            }
+            Get-LocalSetting
+        })
+        @($shell.Invoke()) | Should -Be @('personnel')
+        $shell.Streams.Error | Should -BeNullOrEmpty
+        $shell.Streams.Warning | Should -BeNullOrEmpty
+    }
+
+    It 'affiche la version du fichier devant le statut <Admin>/<Elevated>, même après une ancienne constante' -ForEach @(
+        @{ Admin = $false; Elevated = $false }
+        @{ Admin = $true; Elevated = $false }
+        @{ Admin = $true; Elevated = $true }
+    ) {
+        $shell.Runspace.SessionStateProxy.SetVariable('admin', $Admin)
+        $shell.Runspace.SessionStateProxy.SetVariable('elevated', $Elevated)
+        $null = $shell.AddScript({
+            New-Variable -Name PowerShellProfileVersion -Value '0.1.0' -Option Constant
+            . $fixtureProfile
+        }).Invoke()
+        $shell.Streams.Error | Should -BeNullOrEmpty
+        $messages = @($shell.Streams.Information | ForEach-Object MessageData)
+        $messages[0] | Should -Match '^Microsoft\.PowerShell_profile\.ps1 v\d+\.\d+\.\d+$'
+        $messages[0] | Should -Not -Match ' v0\.1\.0$'
+        if ($IsWindows) {
+            $messages | Should -HaveCount 3
+            $messages[1] | Should -BeExactly "AccountAdmin: $($Admin.ToString().ToLowerInvariant())"
+            $messages[2] | Should -BeExactly "IsShellElevated: $($Elevated.ToString().ToLowerInvariant())"
+        }
+        else { $messages | Should -HaveCount 1 }
+    }
+
+    It 'ajoute la durée à la bannière uniquement en mode debug' {
+        $env:POWERSHELL_PROFILE_DEBUG = '1'
+        $null = $shell.AddScript({ . $fixtureProfile }).Invoke()
+        $shell.Streams.Error | Should -BeNullOrEmpty
+        $messages = @($shell.Streams.Information | ForEach-Object MessageData)
+        $messages[-1] | Should -Match '^Profil PowerShell chargé en .+ ms\.$'
     }
 
     It 'transmet les chemins du profil local au script compagnon' {
-        Set-Content -LiteralPath $localProfile -Value @'
-$PsmuxWorkspace = @{ MainToolsPath = 'C:\Example\Tools'; CodexWorkspacePath = 'C:\Example\Workspace'; GDrivePath = 'D:\Example' }
-'@
-        Set-Content -LiteralPath $companion -Value 'param([hashtable] $Workspace) $Workspace.MainToolsPath'
-
-        & $startup | Should -Be 'C:\Example\Tools'
+        Set-Content -LiteralPath $script:FixtureLocalProfile -Value '$PsmuxWorkspace = @{ MainToolsPath = ''C:\Example\Tools'' }'
+        Set-Content -LiteralPath $script:FixtureCompanion -Value 'param([hashtable] $Workspace) $Workspace.MainToolsPath'
+        $null = $shell.AddScript({ . $fixtureProfile })
+        @($shell.Invoke()) | Should -Be @('C:\Example\Tools')
+        $shell.Streams.Error | Should -BeNullOrEmpty
     }
 
     It 'laisse la console disponible lorsque le rattachement échoue' {
-        Set-Content -LiteralPath $localProfile -Value '$PsmuxWorkspace = @{ MainToolsPath = ''C:\Example\Tools'' }'
-        Set-Content -LiteralPath $companion -Value 'throw ''rattachement impossible'''
-
-        $output = @(& $startup 3>&1)
-        $output.Count | Should -Be 1
-        $output[0] | Should -BeOfType ([System.Management.Automation.WarningRecord])
-        $output[0].Message | Should -Match 'rattachement impossible'
+        Set-Content -LiteralPath $script:FixtureLocalProfile -Value '$PsmuxWorkspace = @{ MainToolsPath = ''C:\Example\Tools'' }'
+        Set-Content -LiteralPath $script:FixtureCompanion -Value 'throw ''rattachement impossible'''
+        $null = $shell.AddScript({ . $fixtureProfile; 'console disponible' })
+        @($shell.Invoke()) | Should -Be @('console disponible')
+        $shell.Streams.Warning | Should -HaveCount 1
+        $shell.Streams.Warning[0].Message | Should -Match 'rattachement impossible'
+        $shell.Streams.Error | Should -BeNullOrEmpty
     }
 
-    It 'ignore le démarrage sans profil local' {
-        Set-Content -LiteralPath $companion -Value 'throw ''démarrage inattendu'''
-
-        $output = @(& $startup 3>&1)
-        $output.Count | Should -Be 0
-    }
-}
-
-Describe 'Modules facultatifs absents ou déjà chargés' {
-    BeforeAll {
-        $moduleStart = $script:ProfileSource.IndexOf('$profileModules = @(')
-        $moduleEnd = $script:ProfileSource.IndexOf('# 8. Sessions psmux', $moduleStart)
-        if ($moduleStart -lt 0 -or $moduleEnd -le $moduleStart) {
-            throw 'Bornes introuvables pour le bloc des modules facultatifs.'
-        }
-        $script:OptionalModuleBlock = [scriptblock]::Create(
-            $script:ProfileSource.Substring($moduleStart, $moduleEnd - $moduleStart)
-        )
-        $readLineStart = $script:ProfileSource.IndexOf('# 5. PSReadLine')
-        $readLineEnd = $script:ProfileSource.IndexOf('# 6. Fonctions utilitaires', $readLineStart)
-        if ($readLineStart -lt 0 -or $readLineEnd -le $readLineStart) {
-            throw 'Bornes introuvables pour le bloc PSReadLine.'
-        }
-        $script:ReadLineBlock = [scriptblock]::Create(
-            $script:ProfileSource.Substring($readLineStart, $readLineEnd - $readLineStart)
-        )
+    It 'ignore le démarrage sans profil local et tolère les modules absents' {
+        Set-Content -LiteralPath $script:FixtureCompanion -Value 'throw ''démarrage inattendu'''
+        $null = $shell.AddScript({ . $fixtureProfile; $moduleQueries })
+        $queries = @($shell.Invoke())
+        $queries | Should -Contain 'PSReadLine/True'
+        $queries | Should -Contain 'posh-git/True'
+        $queries | Should -Not -Contain 'ZLocation/True'
+        $queries | Should -Not -Contain 'Terminal-Icons/True'
+        $shell.Streams.Warning | Should -BeNullOrEmpty
+        $shell.Streams.Error | Should -BeNullOrEmpty
     }
 
-    It 'tolère posh-git absent sans tentative de chargement ou installation' {
-        $__profileInteractive = $true
-        Mock Get-Module { $null }
-        Mock Import-Module { throw 'Import inattendu' }
-        . $script:OptionalModuleBlock
-        Should -Invoke Import-Module -Times 0 -Exactly
+    It 'importe PSReadLine dans la portée appelante et configure les flèches d''historique' {
+        $moduleDirectory = Join-Path $caseDirectory 'PSReadLine'
+        $null = New-Item -ItemType Directory -Path $moduleDirectory
+        Set-Content -LiteralPath (Join-Path $moduleDirectory 'PSReadLine.psm1') -Value @'
+function Set-PSReadLineOption { param($EditMode, $HistoryNoDuplicates, $HistorySearchCursorMovesToEnd, $BellStyle) }
+function Set-PSReadLineKeyHandler { param($Key, $Function) "$Key/$Function" }
+function Get-FixtureReadLine { 'chargé' }
+'@
+        $null = $shell.AddScript({ . $fixtureProfile; Get-FixtureReadLine })
+        @($shell.Invoke()) | Should -Be @('UpArrow/HistorySearchBackward', 'DownArrow/HistorySearchForward', 'chargé')
+        $shell.Streams.Warning | Should -BeNullOrEmpty
+        $shell.Streams.Error | Should -BeNullOrEmpty
     }
 
-    It 'ne réimporte pas posh-git déjà chargé' {
-        $__profileInteractive = $true
-        Mock Get-Module { [pscustomobject]@{ Name = 'posh-git' } }
-        Mock Import-Module { throw 'Import inattendu' }
-        . $script:OptionalModuleBlock
-        Should -Invoke Import-Module -Times 0 -Exactly
-        Should -Invoke Get-Module -Times 0 -Exactly -ParameterFilter { $ListAvailable }
-    }
-
-    It 'ne recherche aucun module facultatif en mode non interactif' {
-        $__profileInteractive = $false
-        Mock Get-Module { throw 'Recherche inattendue' }
-        Mock Import-Module { throw 'Import inattendu' }
-        . $script:OptionalModuleBlock
-        Should -Invoke Get-Module -Times 0 -Exactly
-        Should -Invoke Import-Module -Times 0 -Exactly
-    }
-
-    It 'tolère PSReadLine absent sans erreur de chargement' {
-        $__profileInteractive = $true
-        Mock Get-Module { $null }
-        Mock Import-Module { throw 'Import inattendu' }
-        . $script:ReadLineBlock
-        Should -Invoke Import-Module -Times 0 -Exactly
-    }
-}
-
-Describe 'Affichage de la version du profil' {
-    BeforeAll {
-        $displayCommands = @($script:ProfileAst.FindAll({
-            param($node)
-            $node -is [System.Management.Automation.Language.CommandAst] -and
-            $node.GetCommandName() -eq 'Write-Information' -and
-            $node.Extent.Text -match '\$PowerShellProfileVersion\b'
-        }, $true))
-        if ($displayCommands.Count -ne 1) {
-            throw 'Un unique Write-Information affichant PowerShellProfileVersion est attendu.'
-        }
-        $script:VersionDisplayCommand = $displayCommands[0]
-
-        $guardStatements = @($script:ProfileAst.EndBlock.Statements | Where-Object {
-            $_ -is [System.Management.Automation.Language.IfStatementAst] -and
-            $_.Extent.Text -match '-not\s+\$__profileInteractive' -and
-            $_.Extent.Text -match '\breturn\b'
+    It 'importe posh-git dans la portée appelante et évite un second import' {
+        $moduleDirectory = Join-Path $caseDirectory 'posh-git'
+        $null = New-Item -ItemType Directory -Path $moduleDirectory
+        Set-Content -LiteralPath (Join-Path $moduleDirectory 'posh-git.psm1') -Value "function Get-FixtureGitStatus { 'chargé' }"
+        $null = $shell.AddScript({
+            . $fixtureProfile
+            Get-FixtureGitStatus
+            $moduleQueries.Clear()
+            . Import-PowerShellProfile -Path $fixtureProfile
+            Get-FixtureGitStatus
+            $moduleQueries | Where-Object { $_ -like 'posh-git/*' }
         })
-        if ($guardStatements.Count -ne 1) {
-            throw 'Un unique garde fail-fast non interactif est attendu.'
-        }
-        $script:NonInteractiveGuard = $guardStatements[0]
-    }
-
-    It 'affiche la version après le garde non interactif' {
-        $script:VersionDisplayCommand.Extent.StartLineNumber |
-            Should -BeGreaterThan $script:NonInteractiveGuard.Extent.EndLineNumber
-    }
-
-    It 'affiche systématiquement la version en mode interactif indépendamment du debug' {
-        $script:VersionDisplayCommand.Extent.Text | Should -Match "'\{0\} v\{1\}'"
-        $ancestor = $script:VersionDisplayCommand.Parent
-        while ($null -ne $ancestor) {
-            $ancestor | Should -Not -BeOfType ([System.Management.Automation.Language.IfStatementAst])
-            $ancestor = $ancestor.Parent
-        }
-    }
-
-    It 'affiche immédiatement les valeurs <AccountText>/<ElevationText> sous la version' -Skip:(-not $IsWindows) -ForEach @(
-        @{ AccountAdmin = $false; IsShellElevated = $false; AccountText = 'false'; ElevationText = 'false' }
-        @{ AccountAdmin = $true; IsShellElevated = $false; AccountText = 'true'; ElevationText = 'false' }
-        @{ AccountAdmin = $true; IsShellElevated = $true; AccountText = 'true'; ElevationText = 'true' }
-    ) {
-        Mock Get-ShellAdminStatus {
-            [pscustomobject]@{ AccountAdmin = $AccountAdmin; IsShellElevated = $IsShellElevated }
-        }
-        $statements = $script:ProfileAst.EndBlock.Statements
-        $versionIndex = $statements.IndexOf($script:VersionDisplayCommand.Parent)
-        $versionIndex | Should -BeGreaterOrEqual 0
-        $bannerProbe = Join-Path $TestDrive 'profile-banner.ps1'
-        Set-Content -LiteralPath $bannerProbe -Value @(
-            '$PowerShellProfileVersion = ''1.0.1'''
-            $statements[$versionIndex].Extent.Text
-            $statements[$versionIndex + 1].Extent.Text
-        )
-
-        $banner = @(& $bannerProbe 6>&1)
-
-        $banner.Count | Should -Be 3
-        $banner[0].MessageData | Should -BeExactly 'profile-banner.ps1 v1.0.1'
-        $banner[1].MessageData | Should -BeExactly "AccountAdmin: $AccountText"
-        $banner[2].MessageData | Should -BeExactly "IsShellElevated: $ElevationText"
-    }
-
-    It 'conserve une version de publication SemVer stricte' {
-        $script:ProfileSource | Should -Match "PowerShellProfileVersion'\s+-Value\s+'\d+\.\d+\.\d+'"
-    }
-
-    It 'réserve POWERSHELL_PROFILE_DEBUG au diagnostic du temps de chargement' {
-        $debugBlocks = @($script:ProfileAst.EndBlock.Statements | Where-Object {
-            $_ -is [System.Management.Automation.Language.IfStatementAst] -and
-            $_.Extent.Text -match '\$env:POWERSHELL_PROFILE_DEBUG' -and
-            $_.Extent.Text -match 'Profil PowerShell chargé en'
-        })
-        $debugBlocks.Count | Should -Be 1
-        $debugBlocks[0].Extent.Text | Should -Not -Match '\$PowerShellProfileVersion\b'
+        @($shell.Invoke()) | Should -Be @('chargé', 'chargé', 'posh-git/False')
+        $shell.Streams.Warning | Should -BeNullOrEmpty
+        $shell.Streams.Error | Should -BeNullOrEmpty
     }
 }
 

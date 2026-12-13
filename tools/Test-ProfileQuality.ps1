@@ -44,28 +44,42 @@ foreach ($name in @('PSScriptAnalyzer', 'Pester')) {
 
 $null = New-Item -ItemType Directory -Path $ReportDirectory -Force -ErrorAction Stop
 $ReportDirectory = (Resolve-Path -LiteralPath $ReportDirectory).ProviderPath
+$projectRoot = Split-Path -Parent $PSScriptRoot
+$testDirectory = Join-Path $projectRoot 'tests'
+$scriptExtensions = @('.ps1', '.psm1', '.psd1')
+if (Test-Path -LiteralPath (Join-Path $projectRoot '.git')) {
+    $tracked = git -C $projectRoot -c core.quotepath=false ls-files -z -- '*.ps1' '*.psm1' '*.psd1'
+    if ($LASTEXITCODE -ne 0) { throw "Impossible d'inventorier les scripts suivis par Git." }
+    $inventory = foreach ($relativePath in ($tracked -split [char]0)) {
+        if ($relativePath) { Get-Item -LiteralPath (Join-Path $projectRoot $relativePath) -ErrorAction Stop }
+    }
+}
+else {
+    # Un kit exporté conserve le profil à la racine, les outils et les tests.
+    $inventory = @(
+        Get-ChildItem -LiteralPath $projectRoot -File
+        Get-ChildItem -LiteralPath $PSScriptRoot, $testDirectory -File -Recurse
+    ) | Where-Object Extension -In $scriptExtensions
+}
+$testPrefix = $testDirectory + [IO.Path]::DirectorySeparatorChar
+$testFiles = @($inventory | Where-Object { $_.FullName.StartsWith($testPrefix) })
+$bundledEntries = @(
+    (Join-Path $projectRoot 'Microsoft.PowerShell_profile.ps1')
+    (Join-Path $PSScriptRoot 'Initialize-PsmuxWorkspace.ps1')
+)
 $productionFiles = @(
     $resolvedProfile
     $resolvedPsmuxInit
-    (Join-Path $PSScriptRoot 'Install-Profile.ps1')
-    (Join-Path $PSScriptRoot 'Install-ProfileValidationToolset.ps1')
-    (Join-Path $PSScriptRoot 'Test-ProfileQuality.ps1')
-)
+    foreach ($file in $inventory) {
+        if ($file.FullName -notin $bundledEntries -and -not $file.FullName.StartsWith($testPrefix) -and
+            $file.Name -ne 'Microsoft.PowerShell_profile.local.ps1') { $file.FullName }
+    }
+) | Sort-Object -Unique
 if ($IncludeLocal) {
     $localPath = Join-Path (Split-Path $resolvedProfile -Parent) 'Microsoft.PowerShell_profile.local.ps1'
     if (Test-Path -LiteralPath $localPath -PathType Leaf) { $productionFiles += $localPath }
 }
-$testDirectory = Join-Path (Split-Path -Parent $PSScriptRoot) 'tests'
-$profileTestPath = Join-Path $testDirectory 'Test-Profile.Tests.ps1'
-$psmuxInitTestPath = Join-Path $testDirectory 'Test-PsmuxInitialization.Tests.ps1'
-$installerTestPath = Join-Path $testDirectory 'Test-ProfileInstallation.Tests.ps1'
-$syntaxFiles = @($productionFiles) + @(
-    $profileTestPath
-    $psmuxInitTestPath
-    $installerTestPath
-    (Join-Path $PSScriptRoot 'ProfileValidationAnalyzerSettings.psd1')
-    (Join-Path $PSScriptRoot 'ProfileValidationModuleVersions.psd1')
-)
+$syntaxFiles = @($productionFiles) + @($testFiles | ForEach-Object FullName)
 
 $syntaxDiagnostics = @(
     foreach ($file in $syntaxFiles) {
@@ -105,9 +119,14 @@ $configuration = New-PesterConfiguration
 $configuration.TestRegistry.Enabled = $false
 $configuration.Run.Path = @()
 $configuration.Run.Container = @(
-    (New-PesterContainer -Path $profileTestPath -Data @{ ProfilePath = $resolvedProfile })
-    (New-PesterContainer -Path $psmuxInitTestPath -Data @{ PsmuxInitPath = $resolvedPsmuxInit })
-    (New-PesterContainer -Path $installerTestPath)
+    foreach ($testFile in $testFiles | Where-Object Name -Like '*.Tests.ps1') {
+        $data = switch ($testFile.Name) {
+            'Test-Profile.Tests.ps1' { @{ ProfilePath = $resolvedProfile } }
+            'Test-PsmuxInitialization.Tests.ps1' { @{ PsmuxInitPath = $resolvedPsmuxInit } }
+            default { @{} }
+        }
+        New-PesterContainer -Path $testFile.FullName -Data $data
+    }
 )
 $configuration.Run.PassThru = $true
 $configuration.Run.Exit = $false
@@ -135,6 +154,7 @@ $summary = [pscustomobject]@{
     Pester = (Get-Module Pester).Version.ToString()
     PSScriptAnalyzer = (Get-Module PSScriptAnalyzer).Version.ToString()
     ParserErrors = $syntaxDiagnostics.Count
+    AnalyzedFiles = @($productionFiles)
     AnalyzerBlockingDiagnostics = $blockingDiagnostics.Count
     AnalyzerTotalDiagnostics = $analyzerDiagnostics.Count
     TestsTotal = $result.TotalCount

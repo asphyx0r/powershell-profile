@@ -26,6 +26,12 @@ The installer deploys the profile and the repository's
 `tools/Initialize-PsmuxWorkspace.ps1` companion, which it installs as
 `Psmux-Init.ps1`.
 
+On Windows, installation preserves the Internet zone mark on downloaded
+scripts, including with `--force`. After reviewing the source, you can
+unblock each installed file manually with `Unblock-File -LiteralPath`.
+If recovery encounters a concurrent edit, the installer reports the paths
+of the files available for manual recovery.
+
 ## Usage
 
 Open a new interactive PowerShell 7 console to load the profile. In an
@@ -59,15 +65,61 @@ $PsmuxWorkspace = @{
 
 With the workspace configured and `psmux` and `codex` on `PATH`, the profile can
 start the workspace when you open an interactive console outside PSMux. If
-startup fails, the PowerShell prompt remains available. The Codex pane appends
-terminal output, which may contain private content, to `$env:TEMP/codex.log`
-by default.
+startup fails, the PowerShell prompt remains available.
+
+Capture of the Codex pane is disabled by default. To record a **new** Codex
+session, add these settings after the workspace definition. Choose an existing
+directory on a local Windows volume that supports access control.
+
+```powershell
+$PsmuxWorkspace.EnableCodexCapture = $true
+$PsmuxWorkspace.LogDirectory = $env:TEMP
+```
+
+The collector stores raw terminal output, which may contain private content,
+in the user-only `psmux-codex-capture` subdirectory. Read
+`codex-capture.previous.log` followed by `codex-capture.log` for the latest
+output. Each file holds at most 5 MiB (5,242,880 bytes). Rotation happens
+while the session runs. Existing `codex.log` files are outside this rotation.
 
 Install the included [.psmux.conf](.psmux.conf) separately as
 `$HOME/.psmux.conf`. If you already have that file, review and merge the
 settings. The configuration expects the external PPM plugin manager at
 `~/.psmux/plugins/ppm/plugin.conf` and lists the continuum, logging and
 resurrect plugins.
+
+### Runtime dependency references
+
+The Windows verification used PSMux 3.4.0 (build `20aa1d7`). The WinGet
+version probe reported `v1.30.320`. The available commands for querying
+packages and repairing WinGet came from `Microsoft.WinGet.Client` 1.29.380.
+To compare the tools on another machine:
+
+```powershell
+psmux --version
+winget --version
+Get-Command Get-WinGetPackage, Find-WinGetPackage, Repair-WinGetPackageManager |
+    Select-Object Name, Source, Version
+```
+
+The installed PPM, continuum, logging and resurrect plugin files matched
+revision `0805ad25410d5d82be779bee6f95be7dd2fcfd77` of the
+[PSMux plugins repository](https://github.com/psmux/psmux-plugins/tree/0805ad25410d5d82be779bee6f95be7dd2fcfd77),
+allowing for Windows line endings. PPM installs copies of the plugin
+directories. To compare their actual contents, run this check in a scratch
+directory. A difference or a missing file requires review.
+
+```powershell
+git clone --no-checkout https://github.com/psmux/psmux-plugins.git plugin-reference
+git -C plugin-reference checkout --detach 0805ad25410d5d82be779bee6f95be7dd2fcfd77
+$plugins = 'ppm', 'psmux-continuum', 'psmux-logging', 'psmux-resurrect'
+foreach ($name in $plugins) {
+    $installed = Join-Path $HOME ".psmux/plugins/$name"
+    $reference = Join-Path plugin-reference $name
+    git diff --no-index --ignore-cr-at-eol -- $reference $installed
+    if ($LASTEXITCODE -ne 0) { throw "Verify the installed plugin: $name" }
+}
+```
 
 ## Validation
 
@@ -80,7 +132,9 @@ pwsh -NoProfile -File ./tools/Install-ProfileValidationToolset.ps1
 pwsh -NoProfile -NonInteractive -File ./tools/Test-ProfileQuality.ps1
 ```
 
-The checks parse scripts, run PSScriptAnalyzer and execute the Pester tests.
+The checks inventory tracked PowerShell files in a Git checkout, parse them,
+run PSScriptAnalyzer on production files and execute the Pester suites in
+`tests/`. Exported kits use the root, `tools/` and `tests/` directories.
 They write reports to `tools/reports/` by default. Validate the live Windows
 and PSMux behavior separately.
 

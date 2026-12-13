@@ -2,8 +2,12 @@ param(
     [string] $PsmuxInitPath = (Join-Path (Split-Path $PSScriptRoot -Parent) 'tools/Initialize-PsmuxWorkspace.ps1')
 )
 
+if (-not (Test-Path -LiteralPath $PsmuxInitPath -PathType Leaf)) {
+    throw "Le compagnon PSMux à tester est introuvable : '$PsmuxInitPath'."
+}
+
 BeforeAll {
-    $script:PsmuxInitPathUnderTest = (Resolve-Path -LiteralPath $PsmuxInitPath).ProviderPath
+    $script:PsmuxInitPathUnderTest = (Resolve-Path -LiteralPath $PsmuxInitPath -ErrorAction Stop).ProviderPath
     $script:PsmuxInitSource = Get-Content -LiteralPath $script:PsmuxInitPathUnderTest -Raw
     $tokens = $null
     $parseErrors = $null
@@ -18,7 +22,7 @@ BeforeAll {
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst]
     }, $false)
     foreach ($definition in $definitions) {
-        . ([scriptblock]::Create($definition.Extent.Text))
+        Set-Item -LiteralPath ('Function:{0}' -f $definition.Name) -Value $definition.Body.GetScriptBlock()
     }
 
     $script:PwshExecutable = (Get-Process -Id $PID).Path
@@ -88,7 +92,6 @@ Describe 'Détection des sessions psmux' {
 Describe 'Validation des prérequis avant mutation' {
     BeforeEach {
         Mock Get-PsmuxInitApplicationPath {
-            param($Name, $MissingMessage)
             if ($Name -eq 'psmux') { return 'C:\resolved\psmux.exe' }
             if ($Name -eq 'codex') { return 'C:\resolved\codex.exe' }
             throw "Application inattendue : $Name"
@@ -99,7 +102,6 @@ Describe 'Validation des prérequis avant mutation' {
 
     It 'refuse un répertoire obligatoire absent avant toute mutation psmux' {
         Mock Test-Path {
-            param($LiteralPath, $PathType)
             return $LiteralPath -ne 'C:\missing-tools'
         }
 
@@ -113,6 +115,19 @@ Describe 'Validation des prérequis avant mutation' {
 
         Should -Invoke Invoke-PsmuxCommand -Times 0 -Exactly
     }
+
+    It 'refuse un chemin de capture impropre avant de créer main ou codex' {
+        $paths = @{ MainToolsPath = $TestDrive; CodexWorkspacePath = $TestDrive; GDrivePath = $TestDrive }
+        { Invoke-PsmuxInitialization @paths -EnableCodexCapture $true -LogDirectory '..\journal' } |
+            Should -Throw '*LogDirectory*'
+        Should -Invoke Invoke-PsmuxCommand -Times 0 -Exactly
+    }
+
+    It 'accepte uniquement un booléen explicite pour activer la capture' {
+        { Invoke-PsmuxInitialization -EnableCodexCapture 'false' } | Should -Throw
+        { Invoke-PsmuxInitialization -EnableCodexCapture 1 } | Should -Throw
+        Should -Invoke Invoke-PsmuxCommand -Times 0 -Exactly
+    }
 }
 
 Describe 'Orchestration psmux robuste' {
@@ -122,9 +137,8 @@ Describe 'Orchestration psmux robuste' {
             MainToolsPath = 'C:\Example\Tools'
             CodexWorkspacePath = 'C:\Example\Workspace'
             GDrivePath = 'D:\Example'
-            LogPath = Join-Path $TestDrive 'codex.log'
         }
-        $workspacePaths = @{
+        $script:WorkspacePaths = @{
             MainToolsPath = $script:Prerequisites.MainToolsPath
             CodexWorkspacePath = $script:Prerequisites.CodexWorkspacePath
             GDrivePath = $script:Prerequisites.GDrivePath
@@ -162,7 +176,7 @@ Describe 'Orchestration psmux robuste' {
             return [pscustomobject]@{ ExitCode = 0; Output = @() }
         }
 
-        { Invoke-PsmuxInitialization @workspacePaths } | Should -Throw '*split simulé*'
+        { Invoke-PsmuxInitialization @script:WorkspacePaths } | Should -Throw '*split simulé*'
 
         Should -Invoke Invoke-PsmuxCommand -Times 1 -Exactly -ParameterFilter {
             $ArgumentList[0] -eq 'kill-session' -and $ArgumentList -contains 'main'
@@ -173,9 +187,9 @@ Describe 'Orchestration psmux robuste' {
     }
 
     It 'valide le pane ID et nettoie codex si la création retourne un identifiant invalide' {
-        Set-Content -LiteralPath $script:Prerequisites.LogPath -Value 'journal déjà présent'
+        $legacyLog = Join-Path $TestDrive 'codex.log'
+        Set-Content -LiteralPath $legacyLog -Value 'journal déjà présent'
         Mock Test-PsmuxSession {
-            param($ExecutablePath, $Name)
             return $Name -eq 'main'
         }
         Mock Invoke-PsmuxCommand {
@@ -185,22 +199,24 @@ Describe 'Orchestration psmux robuste' {
             return [pscustomobject]@{ ExitCode = 0; Output = @() }
         }
 
-        { Invoke-PsmuxInitialization @workspacePaths } | Should -Throw '*Identifiant de pane*'
+        { Invoke-PsmuxInitialization @script:WorkspacePaths } | Should -Throw '*Identifiant de pane*'
 
         Should -Invoke Invoke-PsmuxCommand -Times 1 -Exactly -ParameterFilter {
             $ArgumentList[0] -eq 'kill-session' -and $ArgumentList -contains 'codex'
         }
-        Get-Content -LiteralPath $script:Prerequisites.LogPath | Should -Be 'journal déjà présent'
+        Get-Content -LiteralPath $legacyLog | Should -Be 'journal déjà présent'
     }
 
-    It 'protège le chemin du journal passé à pipe-pane' {
-        $logDirectory = Join-Path $TestDrive 'répertoire avec espaces'
+    It 'crée codex avec la capture <Mode>' -ForEach @(
+        @{ Mode = 'absente'; Options = @{}; Count = 0 }
+        @{ Mode = 'désactivée'; Options = @{ EnableCodexCapture = $false }; Count = 0 }
+        @{ Mode = 'activée'; Options = @{ EnableCodexCapture = $true }; Count = 1 }
+    ) {
+        $logDirectory = Join-Path $TestDrive "répertoire avec espaces $Mode"
         $null = New-Item -ItemType Directory -Path $logDirectory
-        $script:Prerequisites.LogPath = Join-Path $logDirectory 'codex.log'
-        $script:ExpectedPipeCommand = 'cat >> "{0}"' -f $script:Prerequisites.LogPath
-
+        $script:ExpectedPipeCommand = Get-PsmuxCaptureCommand -CompanionPath $script:PsmuxInitPathUnderTest -LogDirectory $logDirectory
+        Mock Invoke-PsmuxCapture {}
         Mock Test-PsmuxSession {
-            param($ExecutablePath, $Name)
             return $Name -eq 'main'
         }
         Mock Invoke-PsmuxCommand {
@@ -213,11 +229,146 @@ Describe 'Orchestration psmux robuste' {
             return [pscustomobject]@{ ExitCode = 0; Output = @() }
         }
 
-        Invoke-PsmuxInitialization @workspacePaths
+        Invoke-PsmuxInitialization @script:WorkspacePaths @Options -LogDirectory $logDirectory
 
-        Should -Invoke Invoke-PsmuxCommand -Times 1 -Exactly -ParameterFilter {
-            $ArgumentList[0] -eq 'pipe-pane' -and
-            $ArgumentList[-1] -eq $script:ExpectedPipeCommand
+        Should -Invoke Invoke-PsmuxCapture -Times $Count -Exactly
+        Should -Invoke Invoke-PsmuxCommand -Times $Count -Exactly -ParameterFilter { $ArgumentList[0] -eq 'pipe-pane' }
+        Should -Invoke Invoke-PsmuxCommand -Times $Count -Exactly -ParameterFilter {
+            $ArgumentList[0] -eq 'pipe-pane' -and $ArgumentList[-1] -ceq $script:ExpectedPipeCommand
         }
+        @(Get-ChildItem -LiteralPath $logDirectory -Force).Count | Should -Be 0
+    }
+}
+
+Describe 'Capture binaire PSMux' {
+    BeforeEach {
+        $script:captureRoot = (New-Item -Path (Join-Path $TestDrive ([guid]::NewGuid())) -ItemType Directory).FullName
+    }
+
+    It 'refuse les chemins ambigus, distants, non fichiers ou absents' {
+        foreach ($invalid in @('relative', '\\localhost\share', 'HKCU:\Software', '\\?\C:\Temp',
+                'C:\tmp:flux', 'C:\tmp\..\cible', (Join-Path $captureRoot 'absent'))) {
+            { Invoke-PsmuxCapture -LogDirectory $invalid } | Should -Throw '*LogDirectory*'
+        }
+    }
+
+    It 'refuse une jonction dans les ancêtres du répertoire' {
+        $target = (New-Item -Path (Join-Path $captureRoot 'cible') -ItemType Directory).FullName
+        $link = New-Item -Path (Join-Path $captureRoot 'jonction') -ItemType Junction -Target $target -ErrorAction Stop
+        try {
+            { Invoke-PsmuxCapture -LogDirectory $link.FullName } | Should -Throw '*jonction*'
+            @(Get-ChildItem -LiteralPath $target).Count | Should -Be 0
+        }
+        finally {
+            $link.Delete()
+        }
+    }
+
+    It 'refuse un répertoire de capture préexistant avec des droits hérités' {
+        $directory = New-Item -ItemType Directory -Path (Join-Path $captureRoot 'psmux-codex-capture')
+        { Invoke-PsmuxCapture -LogDirectory $captureRoot } | Should -Throw '*DACL*'
+        @(Get-ChildItem -LiteralPath $directory.FullName).Count | Should -Be 0
+    }
+
+    It 'refuse un lien physique et libère les fichiers après un échec' {
+        Invoke-PsmuxCapture -LogDirectory $captureRoot
+        $archive = Join-Path $captureRoot 'psmux-codex-capture/codex-capture.previous.log'
+        $otherName = Join-Path $captureRoot 'autre.log'
+        $null = New-Item -Path $otherName -ItemType HardLink -Target $archive -ErrorAction Stop
+        { Invoke-PsmuxCapture -LogDirectory $captureRoot } | Should -Throw '*liens*'
+        Remove-Item -LiteralPath $otherName
+        Invoke-PsmuxCapture -LogDirectory $captureRoot
+    }
+
+    It 'refuse des droits de lecture supplémentaires sur un journal existant' {
+        Invoke-PsmuxCapture -LogDirectory $captureRoot
+        $file = Get-Item -LiteralPath (Join-Path $captureRoot 'psmux-codex-capture/codex-capture.log')
+        $acl = [System.IO.FileSystemAclExtensions]::GetAccessControl($file, 'Access')
+        $everyone = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+        $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($everyone, 'Read', 'Allow'))
+        [System.IO.FileSystemAclExtensions]::SetAccessControl($file, $acl)
+        { Invoke-PsmuxCapture -LogDirectory $captureRoot } | Should -Throw '*autre compte*'
+        $file.Length | Should -Be 0
+    }
+
+    It 'reprend un fichier plein et effectue la rotation au premier nouvel octet' {
+        Invoke-PsmuxCapture -LogDirectory $captureRoot
+        $directory = Join-Path $captureRoot 'psmux-codex-capture'
+        $current = Join-Path $directory 'codex-capture.log'
+        $archive = Join-Path $directory 'codex-capture.previous.log'
+        $bytes = [byte[]]::new(5MB)
+        $bytes[-1] = 97
+        [System.IO.File]::WriteAllBytes($current, $bytes)
+        Invoke-PsmuxCapture -LogDirectory $captureRoot -InputStream ([System.IO.Stream]::Null)
+        (Get-Item -LiteralPath $archive).Length | Should -Be 0
+        $tail = [System.IO.MemoryStream]::new([byte[]] @(98))
+        try {
+            Invoke-PsmuxCapture -LogDirectory $captureRoot -InputStream $tail
+        }
+        finally {
+            $tail.Dispose()
+        }
+        [System.Linq.Enumerable]::SequenceEqual([System.IO.File]::ReadAllBytes($archive), $bytes) | Should -BeTrue
+        [System.IO.File]::ReadAllBytes($current) | Should -Be 98
+    }
+
+    It 'réserve le répertoire et les deux fichiers au compte courant' {
+        Invoke-PsmuxCapture -LogDirectory $captureRoot
+        $directory = Get-Item -LiteralPath (Join-Path $captureRoot 'psmux-codex-capture')
+        $children = @(Get-ChildItem -LiteralPath $directory.FullName)
+        $children.Count | Should -Be 2
+        $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        try {
+            foreach ($item in (@($directory) + $children)) {
+                $acl = Get-Acl -LiteralPath $item.FullName
+                $acl.AreAccessRulesProtected | Should -BeTrue
+                $acl.GetOwner([System.Security.Principal.SecurityIdentifier]) | Should -Be $identity.User
+                $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+                $rules.Count | Should -Be 1
+                $rules[0].IdentityReference | Should -Be $identity.User
+                $rules[0].AccessControlType | Should -Be 'Allow'
+            }
+        }
+        finally {
+            $identity.Dispose()
+        }
+    }
+
+    It 'conserve le suffixe binaire exact après plusieurs rotations depuis le compagnon déployé seul' {
+        $directory = Join-Path $captureRoot 'répertoire avec espaces'
+        $null = New-Item -ItemType Directory -Path $directory
+        $companion = Join-Path $directory 'Psmux-Init.ps1'
+        Copy-Item -LiteralPath $script:PsmuxInitPathUnderTest -Destination $companion
+        $legacy = Join-Path $directory 'codex.log'
+        [System.IO.File]::WriteAllText($legacy, 'ancien')
+        $pipeCommand = Get-PsmuxCaptureCommand -CompanionPath $companion -LogDirectory $directory
+        $pipeCommand | Should -Not -Match ([regex]::Escape($directory))
+        $info = [System.Diagnostics.ProcessStartInfo]::new($script:PwshExecutable, $pipeCommand.Substring(5))
+        $info.UseShellExecute = $false
+        $info.RedirectStandardInput = $true
+        $info.RedirectStandardError = $true
+        $info.CreateNoWindow = $true
+        $bytes = [byte[]]::new(15MB + 731)
+        [Random]::new(65537).NextBytes($bytes)
+        $process = [System.Diagnostics.Process]::Start($info)
+        try {
+            $process.StandardInput.BaseStream.Write($bytes)
+            $process.StandardInput.Close()
+            $process.WaitForExit(30000) | Should -BeTrue
+            $process.ExitCode | Should -Be 0 -Because $process.StandardError.ReadToEnd()
+        }
+        finally {
+            if (-not $process.HasExited) { $process.Kill() }
+            $process.Dispose()
+        }
+        $captured = Join-Path $directory 'psmux-codex-capture'
+        $archive = [System.IO.File]::ReadAllBytes((Join-Path $captured 'codex-capture.previous.log'))
+        $current = [System.IO.File]::ReadAllBytes((Join-Path $captured 'codex-capture.log'))
+        $archive.Length | Should -Be 5MB
+        $current.Length | Should -Be 731
+        [System.Linq.Enumerable]::SequenceEqual($archive, [System.Linq.Enumerable]::Take(
+            [System.Linq.Enumerable]::Skip($bytes, 10MB), 5MB)) | Should -BeTrue
+        [System.Linq.Enumerable]::SequenceEqual($current, [System.Linq.Enumerable]::Skip($bytes, 15MB)) | Should -BeTrue
+        [System.IO.File]::ReadAllText($legacy) | Should -BeExactly 'ancien'
     }
 }
