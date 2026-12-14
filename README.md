@@ -17,7 +17,9 @@ pwsh -NoProfile -File ./tools/Install-Profile.ps1 --target Current
 
 `Current` targets the current user's profile for the console host.
 `--target All` selects the current user's profile for all hosts. To approve
-an installer prompt, enter uppercase `Y`.
+an installer prompt, enter uppercase `Y`. With identical copies in both
+scopes, startup loads local settings and attaches the workspace once.
+Dot-source `Import-PowerShellProfile` to reload explicitly.
 
 `--force` skips all interactive confirmations. The installer's exact caution is
 `skip user validation (CAUTION: script will overwrite existing files)`.
@@ -30,7 +32,8 @@ installing the second scope keeps an identical companion in place. If it needs t
 change, the installer warns that the replacement affects both scopes and
 asks for confirmation. Use `--dry-run` to preview the impact or `--force`
 to approve the replacement without a prompt. The installer saves the
-previous companion alongside the replacement.
+previous companion alongside the replacement. A second installer reports
+lock contention and stops after 30 seconds if the directory is still busy.
 
 On Windows, installation preserves the Internet zone mark on downloaded
 scripts, including with `--force`. After reviewing the source, you can
@@ -110,33 +113,29 @@ Get-Command Get-WinGetPackage, Find-WinGetPackage, Repair-WinGetPackageManager |
     Select-Object Name, Source, Version
 ```
 
+During maintenance the profile reuses a compatible installed
+`Microsoft.WinGet.Client` from PSGallery after checking the module identity,
+exported cmdlets and parameters. If necessary it installs the qualified
+1.29.380 version. Use PowerShell 7.6 LTS for WinGet maintenance.
+`Update-WinGetPrerequisite -WhatIf` works offline.
+
 The installed PPM, continuum, logging and resurrect plugin files matched
 revision `0805ad25410d5d82be779bee6f95be7dd2fcfd77` of the
 [PSMux plugins repository](https://github.com/psmux/psmux-plugins/tree/0805ad25410d5d82be779bee6f95be7dd2fcfd77),
 allowing for Windows line endings. PPM installs copies of the plugin
 directories. For each update, prepare the four proposed plugin copies in a
 staging directory and select the full upstream commit you have reviewed.
-Run the check below from an empty scratch directory. Set `$pluginRoot` to
-the staging directory for an update or use the installed path shown here
-to verify an existing installation.
+Use a local clone of the upstream repository as the reference. The checker
+exports the selected commit and accepts CRLF differences in text files.
 
 ```powershell
-$revision = '0805ad25410d5d82be779bee6f95be7dd2fcfd77'
-$pluginRoot = Join-Path $HOME '.psmux/plugins'
-git clone --no-checkout https://github.com/psmux/psmux-plugins.git plugin-reference
-if ($LASTEXITCODE -ne 0) { throw 'Could not clone the plugin reference.' }
-git -C plugin-reference checkout --detach $revision
-if ($LASTEXITCODE -ne 0) { throw "Could not check out $revision." }
-$plugins = 'ppm', 'psmux-continuum', 'psmux-logging', 'psmux-resurrect'
-foreach ($name in $plugins) {
-    $installed = Join-Path $pluginRoot $name
-    $reference = Join-Path plugin-reference $name
-    if (-not (Test-Path -LiteralPath $installed -PathType Container)) {
-        throw "Missing plugin directory: $name"
-    }
-    git diff --no-index --ignore-cr-at-eol -- $reference $installed
-    if ($LASTEXITCODE -ne 0) { throw "Plugin verification failed: $name" }
+git clone https://github.com/psmux/psmux-plugins.git plugin-reference
+$check = @{
+    ReferenceRepository = './plugin-reference'
+    Revision = '0805ad25410d5d82be779bee6f95be7dd2fcfd77'
 }
+./tools/Test-PsmuxPlugins.ps1 @check -PluginRoot ./staged-plugins
+./tools/Test-PsmuxPlugins.ps1 @check -PluginRoot (Join-Path $HOME '.psmux/plugins')
 ```
 
 Stop the update if any comparison fails. After all four pass, install
@@ -145,7 +144,8 @@ and record the reviewed revision here.
 
 ## Validation
 
-The quality checks require PowerShell 7.2.11 or later. Install the pinned
+The compatibility floor is PowerShell 7.2.11. Use the maintained 7.6 LTS
+line for daily use. Install the pinned
 Pester and PSScriptAnalyzer versions when you first set up the development
 environment, then run the checks from the repository root.
 
@@ -157,16 +157,26 @@ pwsh -NoProfile -NonInteractive -File ./tools/Test-ProfileQuality.ps1
 The checks inventory tracked PowerShell files in a Git checkout, parse them,
 run PSScriptAnalyzer on production files and execute the Pester suites in
 `tests/`. Exported kits use the root, `tools/` and `tests/` directories.
-They write reports to `tools/reports/` by default. Validate the live Windows
-and PSMux behavior separately.
+They write reports to `tools/reports/` by default. Verify the Windows
+status from each of the three account or token contexts
+with the same checkout. The probe prints the commit and the observed values.
 
-The Windows CI runs the suite in parallel on PowerShell 7.2.11 and 7.7.1.
+```powershell
+./tests/Test-WindowsAdminContext.ps1 -Context Standard
+./tests/Test-WindowsAdminContext.ps1 -Context FilteredAdmin
+./tests/Test-WindowsAdminContext.ps1 -Context ElevatedAdmin
+```
+
+The Windows CI tests PowerShell 7.2.11, 7.6.11 LTS and 7.7.1 in parallel.
+A separate job checks the diff, commit messages and Git hooks. Each job
+checks package hashes on cache hits and misses before extracting them.
 PSScriptAnalyzer 1.24.0 requires .NET 8 or later. When testing 7.2.11,
 pass `-AnalyzerPowerShellPath` with the full path of a PowerShell 7.4+
 executable. Parsing and Pester still run under 7.2.11. The quality summary
 records both engine versions. A successful CI run retains the tested commit,
 the summary and the NUnit results for each engine. If validation stops
-before Pester runs, the artifact lists the reports produced up to that point.
+before Pester runs, the artifact contains a failure notice and the reports
+produced so far.
 
 After the first successful workflow run, select **Profile quality** as a
 required check for `main`. Verify on a pull request that a failing check
@@ -190,7 +200,7 @@ Commit header, line lengths and trailer
 syntax specified in [COMMIT_RULES.md](COMMIT_RULES.md). Review the English
 wording, scope and accuracy of the description before committing.
 
-Before a push, each destination branch revision runs the Pester tests tagged
+Before a push, each distinct destination branch revision runs the Pester tests tagged
 `PrePush` in a temporary directory. They include the shell administrator and
 PSMux capture type contracts. A failing check stops the commit or push.
 
