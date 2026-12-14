@@ -26,6 +26,25 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Install Betterleaks 1.10.1
+        env:
+          RELEASE: https://github.com/betterleaks/betterleaks/releases/download
+          ARCHIVE: betterleaks_1.10.1_linux_x64.tar.gz
+          SHA256: >-
+            c174b42d7aa60caf58c0c3e555c0e4bed01fe6b0d99a412bce777b5af4ce913e
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir -p betterleaks-bin
+          curl -fsSL "$RELEASE/v1.10.1/$ARCHIVE" -o "$ARCHIVE"
+          echo "$SHA256  $ARCHIVE" | sha256sum --check
+          tar -xzf "$ARCHIVE" -C betterleaks-bin betterleaks
+          echo "$RUNNER_TEMP/betterleaks-bin" >> "$GITHUB_PATH"
+
+      - name: Scan Git history for secrets
+        run: >-
+          betterleaks git --log-opts="--diff-merges=first-parent HEAD"
+          --redact --no-banner
+
       # actions/cache v4
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:

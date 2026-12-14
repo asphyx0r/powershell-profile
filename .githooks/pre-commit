@@ -4,11 +4,39 @@ set -euo pipefail
 snapshot=$(mktemp -d)
 trap 'rm -rf -- "${snapshot}"' EXIT
 
+scan_staged_secrets() {
+	# Reserve a distinct exit code for findings so a fallback cannot clear one.
+	local findings=23 status=127
+	if [[ "$(betterleaks version 2>/dev/null)" == '1.10.1' ]]; then
+		betterleaks git --staged --redact --no-banner --exit-code "${findings}" && return 0
+		status=$?
+	fi
+	if ((status != findings)); then
+		printf 'Betterleaks 1.10.1 could not scan the index. Trying Gitleaks.\n' >&2
+		if command -v gitleaks >/dev/null; then
+			if [[ ! -f .gitleaks.toml ]]; then
+				printf 'No repository .gitleaks.toml. Review staged content alongside the fallback scan.\n' >&2
+			fi
+			gitleaks protect --staged --redact --no-banner --exit-code "${findings}" && return 0
+			status=$?
+		fi
+	fi
+	if ((status == findings)); then
+		printf 'Staged changes contain a potential secret. Review the index before committing.\n' >&2
+		return 1
+	fi
+	printf 'No scanner completed. Review all staged content as required by COMMIT_RULES.md.\n' >&2
+}
+
 main() {
 	local file status previous
 	local paths=()
 	local base=()
-	if (($#)); then base=("$(git rev-parse --verify "$1^{tree}")"); fi
+	if (($#)); then
+		base=("$(git rev-parse --verify "$1^{tree}")")
+	else
+		scan_staged_secrets
+	fi
 	local scripts=(':(icase)*.ps1' ':(icase)*.psm1' ':(icase)*.psd1')
 	git -c core.whitespace=trailing-space,tab-in-indent diff --cached --find-renames "${base[@]}" --check -- "${scripts[@]}"
 	git diff --cached --find-renames "${base[@]}" --name-status --diff-filter=AMRT -z -- "${scripts[@]}" >"${snapshot}/changes"

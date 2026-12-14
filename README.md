@@ -168,8 +168,10 @@ pwsh -NoProfile -File ./tests/Test-WindowsAdminContext.ps1 -Context ElevatedAdmi
 ```
 
 The Windows CI tests PowerShell 7.2.11, 7.6.11 LTS and 7.7.1 in parallel.
-A separate job checks the diff, commit messages and Git hooks. Each job
-checks package hashes on cache hits and misses before extracting them.
+A separate job scans the history reachable from the checked-out commit with
+Betterleaks 1.10.1, then checks the diff, commit messages and Git hooks.
+Detected secrets and scanner errors fail the required **Profile quality** check.
+Each job checks package hashes on cache hits and misses before extraction.
 PSScriptAnalyzer 1.24.0 requires .NET 8 or later. When testing 7.2.11,
 pass `-AnalyzerPowerShellPath` with the full path of a PowerShell 7.4+
 executable. Parsing and Pester still run under 7.2.11. The quality summary
@@ -191,6 +193,15 @@ Enable the hooks in each development clone with Git for Windows.
 ```powershell
 git config --local core.hooksPath .githooks
 ```
+
+Install [Betterleaks 1.10.1](https://github.com/betterleaks/betterleaks/releases/tag/v1.10.1)
+on `PATH` and check its version with `betterleaks version`. The pre-commit
+hook scans all staged additions, including Markdown and configuration, with
+the default rules enabled by [.betterleaks.toml](.betterleaks.toml).
+Findings block the commit. If the pinned scanner is unavailable or errors,
+the hook tries Gitleaks. Review the staged content manually when Gitleaks
+uses its default rules or neither scanner completes, as described in
+[COMMIT_RULES.md](COMMIT_RULES.md).
 
 Before a commit, Git checks staged PowerShell changes for trailing whitespace,
 trailing blank lines, tabs in indentation and spacing around operators and

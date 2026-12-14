@@ -24,7 +24,7 @@ expect_refusal() {
 }
 
 main() {
-	local green red environment variable legacy
+	local green red environment variable legacy marker
 	environment=$(git rev-parse --local-env-vars)
 	while IFS= read -r variable; do unset "${variable}"; done <<<"${environment}"
 	git init --quiet --bare --initial-branch=main "${scratch}/remote.git"
@@ -36,7 +36,7 @@ main() {
 	git config --local core.hooksPath .githooks
 	mkdir -p tools tests
 	cp -R -- "${source_root}/.githooks" .
-	cp -- "${source_root}/.gitattributes" .
+	cp -- "${source_root}/.gitattributes" "${source_root}/.betterleaks.toml" .
 	printf 'tests/Test-Value.Tests.ps1 export-ignore\n' >>.gitattributes
 	cp -- "${source_root}"/tools/ProfileValidation{AnalyzerSettings,ModuleVersions}.psd1 tools/
 	printf 'Write-Output 1\n' >'Get-Value [sample].ps1'
@@ -59,6 +59,16 @@ POWERSHELL
 	git commit -qm 'test(git): establish a revision contract' \
 		-m $'Read the returned value.\nNote: the test also checks its type.\nRun the contract on the branch revision.'
 	green=$(git rev-parse HEAD)
+
+	marker=$(printf '%s' 'public hook test fixture' | git hash-object --stdin)
+	printf 'Fixture documentation\n' >fixture.md
+	git add -- fixture.md
+	printf 'gh%s_%s\n' p "${marker:0:36}" >fixture.md
+	bash .githooks/pre-commit
+	git add -- fixture.md
+	printf 'Fixture documentation\n' >fixture.md
+	expect_refusal 'Staged changes contain a potential secret' git commit -qm 'test(git): check staged Markdown'
+	git restore --staged -- fixture.md
 
 	printf 'function Get-Value {\n' >'Get-Value [sample].ps1'
 	git --literal-pathspecs add -- 'Get-Value [sample].ps1'
