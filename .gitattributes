@@ -2,3 +2,5 @@
 .githooks/commit-msg text eol=lf
 .githooks/pre-push text eol=lf
 tests/test-git-hooks.sh text eol=lf
+.github/workflows/*.yml text eol=lf
+.github/workflows/*.yaml text eol=lf
