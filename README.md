@@ -162,9 +162,9 @@ status from each of the three account or token contexts
 with the same checkout. The probe prints the commit and the observed values.
 
 ```powershell
-./tests/Test-WindowsAdminContext.ps1 -Context Standard
-./tests/Test-WindowsAdminContext.ps1 -Context FilteredAdmin
-./tests/Test-WindowsAdminContext.ps1 -Context ElevatedAdmin
+pwsh -NoProfile -File ./tests/Test-WindowsAdminContext.ps1 -Context Standard
+pwsh -NoProfile -File ./tests/Test-WindowsAdminContext.ps1 -Context FilteredAdmin
+pwsh -NoProfile -File ./tests/Test-WindowsAdminContext.ps1 -Context ElevatedAdmin
 ```
 
 The Windows CI tests PowerShell 7.2.11, 7.6.11 LTS and 7.7.1 in parallel.

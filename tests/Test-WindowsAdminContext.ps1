@@ -12,6 +12,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'Windows is required.' }
+if ('PowerShellProfile.ShellAdminStatus' -as [type]) {
+    throw 'Start a fresh pwsh -NoProfile process to measure this revision.'
+}
 $root = Split-Path -Parent $PSScriptRoot
 $file = 'Microsoft.PowerShell_profile.ps1'
 $revision = git -C $root rev-parse HEAD
