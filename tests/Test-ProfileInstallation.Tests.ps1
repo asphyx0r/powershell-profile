@@ -113,9 +113,10 @@ Describe 'Déploiement isolé du profil' {
         @{ InvalidFile = 'custom.ps1'; DryRun = $true;  Scope = 'All';     Existing = $false }
         @{ InvalidFile = 'psmux-init.ps1'; DryRun = $false; Scope = 'All'; Existing = $false }
         @{ InvalidFile = 'psmux-init.ps1'; DryRun = $true; Scope = 'Current'; Existing = $true }
+        @{ InvalidFile = 'Microsoft.PowerShell_profile.local.ps1'; DryRun = $false; Scope = 'All'; Existing = $true }
     ) {
         $invalid = Join-Path $caseDirectory $InvalidFile
-        foreach ($name in 'custom.ps1', 'psmux-init.ps1') {
+        foreach ($name in 'custom.ps1', 'psmux-init.ps1', 'Microsoft.PowerShell_profile.local.ps1') {
             $content = if ($name -eq $InvalidFile) { '# début', 'function Broken {' } else { '# valide' }
             Set-Content -LiteralPath (Join-Path $caseDirectory $name) -Value $content
         }
@@ -157,7 +158,7 @@ Describe 'Déploiement isolé du profil' {
     }
 
     It 'valide les sources sans les exécuter' {
-        foreach ($name in 'custom.ps1', 'psmux-init.ps1') {
+        foreach ($name in 'custom.ps1', 'psmux-init.ps1', 'Microsoft.PowerShell_profile.local.ps1') {
             Set-Content -LiteralPath (Join-Path $caseDirectory $name) -Value "Set-Content -LiteralPath executed.txt -Value '$name'"
         }
         (Invoke-CaseInstaller @('--profile', 'custom.ps1', '--force')).Code | Should -Be 0
@@ -343,7 +344,7 @@ Describe 'Déploiement isolé du profil' {
         }
     }
 
-    It 'conserve les octets et les marques NTFS des deux sources (<Scope>, force <Force>, simulation <DryRun>)' `
+    It 'conserve les octets et les marques NTFS des trois sources (<Scope>, force <Force>, simulation <DryRun>)' `
         -Skip:(-not $IsWindows) -ForEach @(
         @{ Scope = 'Current'; Force = $false; Custom = $false; DryRun = $false }
         @{ Scope = 'All';     Force = $true;  Custom = $true;  DryRun = $false }
@@ -353,13 +354,15 @@ Describe 'Déploiement isolé du profil' {
         $null = New-Item -ItemType Directory -Path $toolDir, $script:Destination
         $installer = Join-Path $toolDir 'Install-Profile.ps1'
         Copy-Item -LiteralPath $script:Installer -Destination $installer
+        $localName = 'Microsoft.PowerShell_profile.local.ps1'
         $sourceNames = if ($Custom) { 'custom.ps1', 'psmux-init.ps1' }
         else { 'Microsoft.PowerShell_profile.ps1', 'tools/Initialize-PsmuxWorkspace.ps1' }
+        $sourceNames += $localName
         $targetProfile = if ($Scope -eq 'All') { 'profile.ps1' } else { 'Microsoft.PowerShell_profile.ps1' }
-        $targetNames = @($targetProfile, 'Psmux-Init.ps1')
+        $targetNames = @($targetProfile, 'Psmux-Init.ps1', $localName)
         $mark = [Text.Encoding]::UTF8.GetBytes("[ZoneTransfer]`r`nZoneId=3`r`n")
         $oldMark = [Text.Encoding]::UTF8.GetBytes("[ZoneTransfer]`nZoneId=4`n")
-        for ($i = 0; $i -lt 2; $i++) {
+        for ($i = 0; $i -lt $sourceNames.Count; $i++) {
             $source = Join-Path $caseDirectory $sourceNames[$i]
             $target = Join-Path $script:Destination $targetNames[$i]
             [IO.File]::WriteAllText($source, "# source $i`r`n", [Text.UnicodeEncoding]::new())
@@ -382,7 +385,7 @@ Describe 'Déploiement isolé du profil' {
                     try { $null = [IO.File]::ReadAllBytes($fixture) }
                     catch [System.UnauthorizedAccessException] {
                         $accessError = $_
-                        @(Get-ChildItem -LiteralPath $script:Destination -Force).Count | Should -Be 2
+                        @(Get-ChildItem -LiteralPath $script:Destination -Force).Count | Should -Be $targetNames.Count
                         foreach ($targetName in $targetNames) {
                             $target = Join-Path $script:Destination $targetName
                             [IO.File]::ReadAllBytes("${target}:OriginalMetadata") | Should -Be $oldMark
@@ -395,14 +398,14 @@ Describe 'Déploiement isolé du profil' {
         }
         $result.Code | Should -Be 0 -Because $result.Text
         $result.Text | Should -Not -Match '(?i)unblock'
-        for ($i = 0; $i -lt 2; $i++) {
+        for ($i = 0; $i -lt $sourceNames.Count; $i++) {
             $source = Join-Path $caseDirectory $sourceNames[$i]
             $target = Join-Path $script:Destination $targetNames[$i]
             [IO.File]::ReadAllBytes("${source}:Zone.Identifier") | Should -Be $mark
             if ($DryRun) {
                 [IO.File]::ReadAllText($target) | Should -BeExactly "# ancien $i"
                 [IO.File]::ReadAllBytes("${target}:OriginalMetadata") | Should -Be $oldMark
-                @(Get-ChildItem -LiteralPath $script:Destination -Force).Count | Should -Be 2
+                @(Get-ChildItem -LiteralPath $script:Destination -Force).Count | Should -Be $targetNames.Count
             }
             else {
                 [IO.File]::ReadAllBytes($target) | Should -Be ([IO.File]::ReadAllBytes($source))
@@ -706,6 +709,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         $src = Join-Path $toolDir 'Initialize-PsmuxWorkspace.ps1'
         $dest = Join-Path $script:Destination 'Psmux-Init.ps1'
         Set-Content -LiteralPath $profileFile -Value '# profil en place'
+        Set-Content -LiteralPath (Join-Path $script:Destination 'Microsoft.PowerShell_profile.local.ps1') -Value '# réglages en place'
         Set-Content -LiteralPath $src -Value '# nouveau compagnon'
         $before = Get-Item -LiteralPath $profileFile
         $modified = $before.LastWriteTimeUtc
@@ -831,22 +835,63 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         $plan = $result -join [Environment]::NewLine
         $plan | Should -Match ([regex]::Escape((Join-Path $script:RepoRoot 'Microsoft.PowerShell_profile.ps1')))
         $plan | Should -Match ([regex]::Escape((Join-Path $script:RepoRoot 'tools/Initialize-PsmuxWorkspace.ps1')))
+        $plan | Should -Match ([regex]::Escape((Join-Path $script:RepoRoot 'Microsoft.PowerShell_profile.local.ps1')))
         $script:Destination | Should -Not -Exist
         @(Get-ChildItem -LiteralPath $caseDirectory -Force).Count | Should -Be 0
     }
 
-    It 'installe les deux scripts du projet dans la destination prévue' {
-        $result = & $script:PwshExecutable -NoProfile -NonInteractive -File $script:InstallHarness `
-            $script:Installer $script:Destination $caseDirectory --target Current --force 2>&1
-
-        $LASTEXITCODE | Should -Be 0 -Because ($result -join [Environment]::NewLine)
+    It 'installe le profil, le compagnon et les réglages locaux du dépôt (<Scope>)' -ForEach @(
+        @{ Scope = 'Current'; ProfileName = 'Microsoft.PowerShell_profile.ps1' }
+        @{ Scope = 'All'; ProfileName = 'profile.ps1' }
+    ) {
+        $result = Invoke-CaseInstaller @('--target', $Scope, '--force')
+        $result.Code | Should -Be 0 -Because $result.Text
         $profileHash = (Get-FileHash -LiteralPath (Join-Path $script:RepoRoot 'Microsoft.PowerShell_profile.ps1')).Hash
         $companionHash = (Get-FileHash -LiteralPath (Join-Path $script:RepoRoot 'tools/Initialize-PsmuxWorkspace.ps1')).Hash
-        (Get-FileHash -LiteralPath (Join-Path $script:Destination 'Microsoft.PowerShell_profile.ps1')).Hash |
+        (Get-FileHash -LiteralPath (Join-Path $script:Destination $ProfileName)).Hash |
             Should -Be $profileHash
         (Get-FileHash -LiteralPath (Join-Path $script:Destination 'Psmux-Init.ps1')).Hash | Should -Be $companionHash
-        @(Get-ChildItem -LiteralPath $script:Destination -Force -Name | Sort-Object) |
-            Should -BeExactly @('Microsoft.PowerShell_profile.ps1', 'Psmux-Init.ps1')
+        $localName = 'Microsoft.PowerShell_profile.local.ps1'
+        (Get-FileHash -LiteralPath (Join-Path $script:Destination $localName)).Hash |
+            Should -Be (Get-FileHash -LiteralPath (Join-Path $script:RepoRoot $localName)).Hash
+        @(Get-ChildItem -LiteralPath $script:Destination -Force).Count | Should -Be 3
+    }
+
+    It 'remplace les réglages locaux avec sauvegarde après accord (<Answer>, force <Force>)' -ForEach @(
+        @{ Answer = 'n'; Force = $false; ExpectedCode = 3 }
+        @{ Answer = 'Y'; Force = $false; ExpectedCode = 0 }
+        @{ Answer = 'n'; Force = $true; ExpectedCode = 0 }
+    ) {
+        $localName = 'Microsoft.PowerShell_profile.local.ps1'
+        $null = New-Item -ItemType Directory -Path $script:Destination
+        $installed = Join-Path $script:Destination $localName
+        Set-Content -LiteralPath $installed -Value '# chemins personnels'
+        $originalHash = (Get-FileHash -LiteralPath $installed).Hash
+        Set-Content -LiteralPath (Join-Path $caseDirectory 'confirmation.txt') -Value $Answer -NoNewline
+        $options = @('--target', 'Current')
+        if ($Force) { $options += '--force' }
+        $preview = Invoke-CaseInstaller ($options + '--dry-run')
+        $preview.Code | Should -Be 0 -Because $preview.Text
+        $preview.Text | Should -Match 'Local settings action: replace'
+        @(Get-ChildItem -LiteralPath $script:Destination -Force).Count | Should -Be 1
+        (Get-FileHash -LiteralPath $installed).Hash | Should -Be $originalHash
+        $result = Invoke-CaseInstaller $options
+        $result.Code | Should -Be $ExpectedCode -Because $result.Text
+        if ($Force) { $result.Text | Should -Not -Match 'overwrite the existing local settings' }
+        else { $result.Text | Should -Match 'overwrite the existing local settings' }
+        if ($ExpectedCode -eq 3) {
+            @(Get-ChildItem -LiteralPath $script:Destination -Force).Count | Should -Be 1
+            (Get-FileHash -LiteralPath $installed).Hash | Should -Be $originalHash
+        }
+        else {
+            $backups = @(Get-ChildItem -LiteralPath $script:Destination -Filter "$localName.bak-*")
+            $backups.Count | Should -Be 1
+            (Get-FileHash -LiteralPath $backups[0].FullName).Hash | Should -Be $originalHash
+            (Get-FileHash -LiteralPath $installed).Hash |
+                Should -Be (Get-FileHash -LiteralPath (Join-Path $script:RepoRoot $localName)).Hash
+            (Invoke-CaseInstaller $options).Code | Should -Be 0
+            @(Get-ChildItem -LiteralPath $script:Destination -Filter "$localName.bak-*").Count | Should -Be 1
+        }
     }
 
     It 'installe un profil personnalisé avec ou sans compagnon (<HasCompanion>)' -ForEach @(
@@ -865,6 +910,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         $LASTEXITCODE | Should -Be 0 -Because ($result -join [Environment]::NewLine)
         (Get-FileHash -LiteralPath (Join-Path $script:Destination 'profile.ps1')).Hash |
             Should -Be (Get-FileHash -LiteralPath $customProfile).Hash
+        (Join-Path $script:Destination 'Microsoft.PowerShell_profile.local.ps1') | Should -Not -Exist
         $targetCompanion = Join-Path $script:Destination 'psmux-init.ps1'
         if ($HasCompanion) {
             (Get-FileHash -LiteralPath $targetCompanion).Hash | Should -Be (Get-FileHash -LiteralPath $customCompanion).Hash
@@ -874,18 +920,24 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         }
     }
 
-    It 'refuse le profil du projet quand le compagnon source est absent' {
+    It 'refuse le paquet du dépôt quand un fichier requis manque (<Missing>)' -ForEach @(
+        @{ Missing = 'companion' }
+        @{ Missing = 'local settings' }
+    ) {
         $incompletePackage = Join-Path $caseDirectory 'package'
         $packageTools = Join-Path $incompletePackage 'tools'
         $null = New-Item -ItemType Directory -Path $packageTools
         $incompleteInstaller = Join-Path $packageTools 'Install-Profile.ps1'
         Copy-Item -LiteralPath $script:Installer -Destination $incompleteInstaller
         Set-Content -LiteralPath (Join-Path $incompletePackage 'Microsoft.PowerShell_profile.ps1') -Value '# Profil'
+        if ($Missing -eq 'local settings') {
+            Set-Content -LiteralPath (Join-Path $packageTools 'Initialize-PsmuxWorkspace.ps1') -Value '# Compagnon'
+        }
         $result = & $script:PwshExecutable -NoProfile -NonInteractive -File $script:InstallHarness `
             $incompleteInstaller $script:Destination $caseDirectory --target Current --force 2>&1
 
         $LASTEXITCODE | Should -Be 1 -Because ($result -join [Environment]::NewLine)
-        ($result -join [Environment]::NewLine) | Should -Match 'Required companion file does not exist'
+        ($result -join [Environment]::NewLine) | Should -Match "Required $Missing file does not exist"
         $script:Destination | Should -Not -Exist
     }
 
@@ -929,16 +981,19 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         }
     }
 
-    It 'annule la modification du compagnon si le profil est verrouillé (<HasPreviousCompanion>)' -ForEach @(
-        @{ HasPreviousCompanion = $true; FileCount = 2 }
+    It 'restaure le compagnon et les réglages locaux si le profil est verrouillé (<HasPreviousCompanion>)' -ForEach @(
+        @{ HasPreviousCompanion = $true; FileCount = 3 }
         @{ HasPreviousCompanion = $false; FileCount = 1 }
     ) {
         $null = New-Item -ItemType Directory -Path $script:Destination
         $existingProfile = Join-Path $script:Destination 'Microsoft.PowerShell_profile.ps1'
         $existingCompanion = Join-Path $script:Destination 'Psmux-Init.ps1'
+        $localName = 'Microsoft.PowerShell_profile.local.ps1'
+        $localTarget = Join-Path $script:Destination $localName
         Set-Content -LiteralPath $existingProfile -Value '# Profil existant'
         if ($HasPreviousCompanion) {
             Set-Content -LiteralPath $existingCompanion -Value '# Compagnon existant'
+            Set-Content -LiteralPath $localTarget -Value '# Chemins personnels'
         }
         $profileLock = [IO.File]::Open($existingProfile, 'Open', 'Read', 'Read')
         try {
@@ -954,9 +1009,11 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         Get-Content -LiteralPath $existingProfile | Should -BeExactly '# Profil existant'
         if ($HasPreviousCompanion) {
             Get-Content -LiteralPath $existingCompanion | Should -BeExactly '# Compagnon existant'
+            Get-Content -LiteralPath $localTarget | Should -BeExactly '# Chemins personnels'
         }
         else {
             $existingCompanion | Should -Not -Exist
+            $localTarget | Should -Not -Exist
         }
         @(Get-ChildItem -LiteralPath $script:Destination -Force).Count | Should -Be $FileCount
         $retry = Invoke-CaseInstaller @('--target', 'Current', '--force')
@@ -965,5 +1022,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
             Should -Be (Get-FileHash -LiteralPath (Join-Path $script:RepoRoot 'Microsoft.PowerShell_profile.ps1')).Hash
         (Get-FileHash -LiteralPath $existingCompanion).Hash |
             Should -Be (Get-FileHash -LiteralPath (Join-Path $script:RepoRoot 'tools/Initialize-PsmuxWorkspace.ps1')).Hash
+        (Get-FileHash -LiteralPath $localTarget).Hash |
+            Should -Be (Get-FileHash -LiteralPath (Join-Path $script:RepoRoot $localName)).Hash
     }
 }

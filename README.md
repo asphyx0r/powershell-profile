@@ -26,7 +26,15 @@ Dot-source `Import-PowerShellProfile` to reload explicitly.
 
 The installer deploys the profile and the repository's
 `tools/Initialize-PsmuxWorkspace.ps1` companion, which it installs as
-`Psmux-Init.ps1`. On one computer, installations targeting the same profile
+`Psmux-Init.ps1`. The installer also copies
+`Microsoft.PowerShell_profile.local.ps1` in the same directory. If the
+installed local settings differ, it asks before replacing them and backs
+up the previous file beside the new one. With `--force`, it makes the same
+backup and replaces the file without prompting. It keeps identical settings
+in place. With `--profile`, it looks for local settings beside the selected
+source profile and installs them if present.
+
+On one computer, installations targeting the same profile
 directory run one at a time. When `Current` and `All` share that directory,
 installing the second scope keeps an identical companion in place. If it needs to
 change, the installer warns that the replacement affects both scopes and
@@ -60,9 +68,9 @@ Use `pwsh -NoProfile` for automation.
 
 ### Optional PSMux workspace
 
-Put machine-specific settings in `Microsoft.PowerShell_profile.local.ps1` next
-to the installed profile. Replace the three example paths with existing folders
-on your machine.
+To customize the workspace, edit `Microsoft.PowerShell_profile.local.ps1`
+beside the installed profile. Set the three paths to existing folders on
+your machine.
 
 ```powershell
 $PsmuxWorkspace = @{

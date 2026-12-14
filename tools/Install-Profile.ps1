@@ -7,7 +7,8 @@ Installs a PowerShell profile for the current user.
 .DESCRIPTION
 Installs a source profile in either the current-host profile or the all-hosts
 profile. The default source is the repository profile. An existing target
-profile is saved during replacement. Downloaded-file marks are preserved.
+profile is saved during replacement. The repository profile includes its
+PSMux companion and local workspace settings. Downloaded-file marks are preserved.
 
 .NOTES
 --force bypasses all interactive confirmations. It can overwrite an existing
@@ -521,6 +522,56 @@ function Confirm-FileReplacement([string] $Path, [string] $Description, [bool] $
     return (Confirm-CliAction "Continue and overwrite the existing ${Description}: ${Path}?")
 }
 
+function Get-CompanionFilePlan(
+    [string] $Label, [string] $SourcePath, [string] $TargetPath, [bool] $Required,
+    [bool] $SharedDirectory, [switch] $KeepIdentical
+) {
+    $description = $Label.ToLowerInvariant()
+    $sourceExists = Test-Path -LiteralPath $SourcePath -PathType Leaf
+    $targetExists = Test-Path -LiteralPath $TargetPath -PathType Leaf
+    if ($sourceExists) {
+        Assert-ReadableFile $SourcePath
+        if (Test-Path -LiteralPath $TargetPath -PathType Container) {
+            throw "Target $description path is occupied by a directory: $TargetPath"
+        }
+    }
+    elseif ($Required) {
+        throw "Required $description file does not exist: $SourcePath"
+    }
+    else {
+        Write-CliWarning "$([IO.Path]::GetFileName($SourcePath)) was not found and will not be installed: $SourcePath"
+    }
+
+    $hash = if ($sourceExists) { Get-ValidatedScriptHash -Path $SourcePath }
+    $mark = if ($sourceExists) { Get-InternetMarkHash -Path $SourcePath }
+    $inPlace = $sourceExists -and (Test-PathsEqual $SourcePath $TargetPath)
+    $identical = $false
+    if ($sourceExists -and $targetExists -and -not $inPlace -and ($SharedDirectory -or $KeepIdentical)) {
+        $identical = $hash -ceq (Get-ProfileStreamHash -Path $TargetPath) -and
+            $mark -ceq (Get-InternetMarkHash -Path $TargetPath)
+        if ($SharedDirectory -and -not $identical) {
+            Write-CliWarning "Replacing $([IO.Path]::GetFileName($TargetPath)) affects both Current and All profiles."
+        }
+    }
+
+    $install = $sourceExists -and -not $inPlace -and -not $identical
+    [pscustomobject]@{
+        Label = $Label
+        SourcePath = $SourcePath
+        TargetPath = $TargetPath
+        SourceExists = $sourceExists
+        TargetExists = $targetExists
+        InPlace = $inPlace
+        Identical = $identical
+        Install = $install
+        Hash = $hash
+        Mark = $mark
+        AllowReadOnly = $false
+        BackupPath = if ($install -and $targetExists) { Get-UniqueBackupPath $TargetPath }
+        Change = [ProfileInstallChange]::new($TargetPath, $description)
+    }
+}
+
 function Get-ProfileInstallationPlan([pscustomobject] $Options, [string] $TargetPath, [string] $TargetDirectory) {
     $repositoryProfilePath = Join-Path (Split-Path -Parent $PSScriptRoot) 'Microsoft.PowerShell_profile.ps1'
     $sourcePath = Resolve-ProfileSource ($Options.Profile ?? $repositoryProfilePath)
@@ -556,52 +607,17 @@ function Get-ProfileInstallationPlan([pscustomobject] $Options, [string] $Target
     }
     $psmuxTargetName = if ($IsWindows -or $usesRepositoryProfile) { 'Psmux-Init.ps1' } else { 'psmux-init.ps1' }
     $psmuxTargetPath = Join-Path $targetDirectory $psmuxTargetName
-    $psmuxSourceExists = Test-Path -LiteralPath $psmuxSourcePath -PathType Leaf
-    $psmuxTargetExists = Test-Path -LiteralPath $psmuxTargetPath -PathType Leaf
-    if ($psmuxSourceExists) {
-        Assert-ReadableFile $psmuxSourcePath
-        if (Test-Path -LiteralPath $psmuxTargetPath -PathType Container) {
-            throw "Target companion path is occupied by a directory: $psmuxTargetPath"
-        }
-    }
-    elseif ($usesRepositoryProfile) {
-        throw "Required companion file does not exist: $psmuxSourcePath"
-    }
-
-    $profileHash = Get-ValidatedScriptHash -Path $sourcePath
-    $profileMark = Get-InternetMarkHash -Path $sourcePath
-    $psmuxHash = if ($psmuxSourceExists) { Get-ValidatedScriptHash -Path $psmuxSourcePath }
-    $psmuxMark = if ($psmuxSourceExists) { Get-InternetMarkHash -Path $psmuxSourcePath }
-    $psmuxPathsEqual = $psmuxSourceExists -and (Test-PathsEqual $psmuxSourcePath $psmuxTargetPath)
-    $sharedCompanionUnchanged = $false
-    if ($psmuxSourceExists -and $psmuxTargetExists -and -not $psmuxPathsEqual) {
-        $otherScope = if ($Options.Target -ceq 'Current') { 'All' } else { 'Current' }
-        $otherProfile = Resolve-ProfileTarget $otherScope
-        $otherDirectory = [IO.Path]::GetDirectoryName($otherProfile)
-        if ((Test-Path -LiteralPath $otherProfile -PathType Leaf) -and
-            ((Test-PathsEqual $targetDirectory $otherDirectory) -or
-                (Get-ProfileDirectoryIdentity $targetDirectory) -ceq (Get-ProfileDirectoryIdentity $otherDirectory))) {
-            $sharedCompanionUnchanged = $psmuxHash -ceq (Get-ProfileStreamHash -Path $psmuxTargetPath) -and
-                $psmuxMark -ceq (Get-InternetMarkHash -Path $psmuxTargetPath)
-            if (-not $sharedCompanionUnchanged) {
-                Write-CliWarning "Replacing $psmuxTargetName affects both Current and All profiles."
-            }
-        }
-    }
-    $installCompanion = $psmuxSourceExists -and -not $psmuxPathsEqual -and -not $sharedCompanionUnchanged
-    $psmuxBackupPath = if ($installCompanion -and $psmuxTargetExists) {
-        Get-UniqueBackupPath $psmuxTargetPath
-    }
-    else {
-        $null
-    }
+    $localName = 'Microsoft.PowerShell_profile.local.ps1'
+    $otherScope = if ($Options.Target -ceq 'Current') { 'All' } else { 'Current' }
+    $otherProfile = Resolve-ProfileTarget $otherScope
+    $otherDirectory = [IO.Path]::GetDirectoryName($otherProfile)
+    $sharedDirectory = $targetDirectoryExists -and (Test-Path -LiteralPath $otherProfile -PathType Leaf) -and
+        ((Test-PathsEqual $targetDirectory $otherDirectory) -or
+            (Get-ProfileDirectoryIdentity $targetDirectory) -ceq (Get-ProfileDirectoryIdentity $otherDirectory))
 
     $context = [pscustomobject]@{
-        ProfileHash = $profileHash
-        ProfileMark = $profileMark
-        PsmuxHash = $psmuxHash
-        PsmuxMark = $psmuxMark
-        InstallCompanion = $installCompanion
+        ProfileHash = Get-ValidatedScriptHash -Path $sourcePath
+        ProfileMark = Get-InternetMarkHash -Path $sourcePath
         SourcePath = $sourcePath
         TargetScope = $Options.Target
         TargetPath = $targetPath
@@ -610,17 +626,13 @@ function Get-ProfileInstallationPlan([pscustomobject] $Options, [string] $Target
         TargetExists = $targetExists
         ProfileInPlace = $profileInPlace
         BackupPath = $backupPath
-        PsmuxSourcePath = $psmuxSourcePath
-        PsmuxSourceExists = $psmuxSourceExists
-        PsmuxTargetPath = $psmuxTargetPath
-        PsmuxTargetExists = $psmuxTargetExists
-        PsmuxPathsEqual = $psmuxPathsEqual
-        SharedCompanionUnchanged = $sharedCompanionUnchanged
-        PsmuxBackupPath = $psmuxBackupPath
-    }
-
-    if (-not $psmuxSourceExists) {
-        Write-CliWarning "psmux-init.ps1 was not found and will not be installed: $psmuxSourcePath"
+        Companions = @(
+            Get-CompanionFilePlan -Label 'Companion' -SourcePath $psmuxSourcePath -TargetPath $psmuxTargetPath `
+                -Required $usesRepositoryProfile -SharedDirectory $sharedDirectory
+            Get-CompanionFilePlan -Label 'Local settings' -SourcePath (Join-Path $sourceDirectory $localName) `
+                -TargetPath (Join-Path $targetDirectory $localName) -Required $usesRepositoryProfile `
+                -SharedDirectory $sharedDirectory -KeepIdentical
+        )
     }
 
     return $context
@@ -658,25 +670,23 @@ function Write-InstallationPlan([pscustomobject] $Context, [bool] $DryRun) {
         [Console]::Out.WriteLine('  Install action:   create the target profile')
     }
 
-    [Console]::Out.WriteLine("  Companion source: $($Context.PsmuxSourcePath)")
-    [Console]::Out.WriteLine("  Companion target: $($Context.PsmuxTargetPath)")
-
-    if (-not $Context.PsmuxSourceExists) {
-        [Console]::Out.WriteLine('  Companion action: skip; source file does not exist')
-    }
-    elseif ($Context.PsmuxPathsEqual) {
-        [Console]::Out.WriteLine('  Companion action: none; source is already at the target path')
-    }
-    elseif ($Context.SharedCompanionUnchanged) {
-        [Console]::Out.WriteLine('  Companion action: keep the identical shared companion')
-    }
-    elseif ($Context.PsmuxTargetExists) {
-        [Console]::Out.WriteLine("  Companion backup: save replaced file to $($Context.PsmuxBackupPath)")
-        [Console]::Out.WriteLine('  Companion action: replace the existing companion file')
-    }
-    else {
-        [Console]::Out.WriteLine('  Companion backup: none; the target companion file does not exist')
-        [Console]::Out.WriteLine('  Companion action: install the companion file')
+    foreach ($file in $Context.Companions) {
+        $label = $file.Label
+        $description = $file.Change.Description
+        [Console]::Out.WriteLine("  $label source: $($file.SourcePath)")
+        [Console]::Out.WriteLine("  $label target: $($file.TargetPath)")
+        $action = if (-not $file.SourceExists) { 'skip; source file does not exist' }
+            elseif ($file.InPlace) { 'none; source is already at the target path' }
+            elseif ($file.Identical) { "keep the identical $description file" }
+            elseif ($file.TargetExists) {
+                [Console]::Out.WriteLine("  $label backup: save replaced file to $($file.BackupPath)")
+                "replace the existing $description file"
+            }
+            else {
+                [Console]::Out.WriteLine("  $label backup: none; the target $description file does not exist")
+                "install the $description file"
+            }
+        [Console]::Out.WriteLine("  $label action: $action")
     }
 
     if ($DryRun) {
@@ -776,7 +786,7 @@ function Undo-ProfileInstallation(
 ) {
     $affected = @($Changes | Where-Object { $_.Published -or $_.BackupPath })
     try {
-        # Capture and verify both targets before restoring either original. All moves refuse overwrite.
+        # Capture and verify all affected targets before restoring any original. All moves refuse overwrite.
         foreach ($change in $affected) {
             if ($change.BackupPath -and -not [IO.File]::Exists($change.BackupPath)) {
                 throw "Original backup is unavailable: '$($change.BackupPath)'."
@@ -1019,36 +1029,38 @@ try {
         $context.BackupPath = $null
     }
 
-    if ($context.InstallCompanion) {
-        if (Test-Path -LiteralPath $context.PsmuxTargetPath -PathType Container) {
-            throw "Target companion path is occupied by a directory: $($context.PsmuxTargetPath)"
+    $filesToInstall = @($context.Companions | Where-Object Install)
+    foreach ($file in $filesToInstall) {
+        $description = $file.Change.Description
+        if (Test-Path -LiteralPath $file.TargetPath -PathType Container) {
+            throw "Target $description path is occupied by a directory: $($file.TargetPath)"
         }
-        $currentPsmuxTargetExists = Test-Path -LiteralPath $context.PsmuxTargetPath -PathType Leaf
-        if ($currentPsmuxTargetExists -and -not $context.PsmuxTargetExists) {
-            throw "The target companion appeared after validation: $($context.PsmuxTargetPath)"
+        $exists = Test-Path -LiteralPath $file.TargetPath -PathType Leaf
+        if ($exists -and -not $file.TargetExists) {
+            throw "The target $description appeared after validation: $($file.TargetPath)"
         }
-        $psmuxReadOnly = $currentPsmuxTargetExists -and $IsWindows -and
-            [System.IO.FileInfo]::new($context.PsmuxTargetPath).IsReadOnly
-        if ($currentPsmuxTargetExists -and -not $options.Force -and
-            -not (Confirm-FileReplacement -Path $context.PsmuxTargetPath -Description 'companion' -ReadOnly $psmuxReadOnly)) {
-            [Console]::Error.WriteLine('Operation cancelled: companion overwrite was not confirmed.')
+        $readOnly = $exists -and $IsWindows -and [System.IO.FileInfo]::new($file.TargetPath).IsReadOnly
+        if ($exists -and -not $options.Force -and
+            -not (Confirm-FileReplacement -Path $file.TargetPath -Description $description -ReadOnly $readOnly)) {
+            [Console]::Error.WriteLine("Operation cancelled: $description overwrite was not confirmed.")
             exit $ExitUserRefusal
         }
-        if (-not $currentPsmuxTargetExists) { $context.PsmuxBackupPath = $null }
+        $file.TargetExists = $exists
+        $file.AllowReadOnly = $options.Force -or $readOnly
+        if (-not $exists) { $file.BackupPath = $null }
     }
 
     $profileChange = [ProfileInstallChange]::new($targetPath, 'profile')
-    $companionChange = [ProfileInstallChange]::new($context.PsmuxTargetPath, 'companion')
     try {
-        if ($context.InstallCompanion) {
+        foreach ($file in $filesToInstall) {
             $parameters = @{
-                Change = $companionChange
-                SourcePath = $context.PsmuxSourcePath
-                ValidatedHash = $context.PsmuxHash
-                SourceMark = $context.PsmuxMark
-                AllowReadOnly = $options.Force -or $psmuxReadOnly
-                TargetExists = $currentPsmuxTargetExists
-                BackupPath = $context.PsmuxBackupPath
+                Change = $file.Change
+                SourcePath = $file.SourcePath
+                ValidatedHash = $file.Hash
+                SourceMark = $file.Mark
+                AllowReadOnly = $file.AllowReadOnly
+                TargetExists = $file.TargetExists
+                BackupPath = $file.BackupPath
                 VerboseLogging = $options.Verbose
             }
             Install-StagedProfileFile @parameters
@@ -1069,14 +1081,15 @@ try {
     }
     catch {
         $installError = $_
-        Undo-ProfileInstallation -Changes @($profileChange, $companionChange) -InstallError $installError `
+        $changes = @($profileChange) + @($context.Companions.Change)
+        Undo-ProfileInstallation -Changes $changes -InstallError $installError `
             -VerboseLogging $options.Verbose
         throw $installError
     }
 
     if ($context.ProfileInPlace) {
         [Console]::Out.WriteLine('The source profile is already located at the selected target path.')
-        if (-not $companionChange.Published) { [Console]::Out.WriteLine('No changes are required.') }
+        if ($filesToInstall.Count -eq 0) { [Console]::Out.WriteLine('No changes are required.') }
     }
     else {
         [Console]::Out.WriteLine('Profile installed successfully.')
@@ -1087,14 +1100,16 @@ try {
         [Console]::Out.WriteLine("Backup: $($profileChange.BackupPath)")
     }
 
-    if ($companionChange.Published) {
-        [Console]::Out.WriteLine("Companion: $($context.PsmuxTargetPath)")
-        if ($companionChange.BackupPath) {
-            [Console]::Out.WriteLine("Companion backup: $($companionChange.BackupPath)")
+    foreach ($file in $context.Companions) {
+        if ($file.Change.Published) {
+            [Console]::Out.WriteLine("$($file.Label): $($file.TargetPath)")
+            if ($file.Change.BackupPath) {
+                [Console]::Out.WriteLine("$($file.Label) backup: $($file.Change.BackupPath)")
+            }
         }
-    }
-    elseif ($context.PsmuxPathsEqual) {
-        [Console]::Out.WriteLine("Companion: $($context.PsmuxTargetPath) (already in place)")
+        elseif ($file.InPlace) {
+            [Console]::Out.WriteLine("$($file.Label): $($file.TargetPath) (already in place)")
+        }
     }
 
     exit $ExitSuccess
