@@ -24,9 +24,7 @@ Dot-source `Import-PowerShellProfile` to reload explicitly.
 `--force` skips all interactive confirmations. The installer's exact caution is
 `skip user validation (CAUTION: script will overwrite existing files)`.
 
-The installer deploys the profile and the repository's
-`tools/Initialize-PsmuxWorkspace.ps1` companion, which it installs as
-`Psmux-Init.ps1`. The installer also copies
+The installer deploys the profile, `Initialize-PsmuxWorkspace.ps1` and
 `Microsoft.PowerShell_profile.local.ps1` in the same directory. If the
 installed local settings differ, it asks before replacing them and backs
 up the previous file beside the new one. With `--force`, it makes the same
@@ -80,11 +78,26 @@ $PsmuxWorkspace = @{
 }
 ```
 
-The profile starts a configured workspace when you open an interactive console
-outside PSMux. If the `psmux` executable or the installed `Psmux-Init.ps1`
-companion is missing, the profile names it in a warning and returns to the
-PowerShell prompt. The companion checks for `codex` on `PATH` only when it
-needs to create the `codex` session.
+Opening an interactive console outside PSMux calls `Start-PsmuxWorkspace`.
+You can also run this function manually. It executes the companion once.
+With the required paths configured, the companion creates any missing
+sessions and attaches to `main`. It looks for the `codex` executable only
+when it needs to create that session.
+
+Without local workspace settings, startup uses the existing sessions.
+
+| Existing sessions | Startup behavior |
+| --- | --- |
+| Both `main` and `codex` | Attach to `main`. |
+| Only `main` | Warn that `codex` is missing and attach to `main`. |
+| Only `codex` or neither session | Warn and return to the PowerShell prompt. |
+
+This warning names the local settings file needed to create `main`.
+
+If the startup function is missing, the profile reports an error. If
+`Initialize-PsmuxWorkspace.ps1` is missing or unreadable, or `psmux` is
+unavailable, a warning explains the cause and the PowerShell prompt remains
+available.
 
 Capture of the Codex pane is disabled by default. To record a **new** Codex
 session, add these settings after the workspace definition. Choose an existing
@@ -234,7 +247,7 @@ and a precise singular noun in PascalCase.
   fixtures that reproduce these installed profiles use the same names.
 - **Pester suites.** Use `Verb-Noun.Tests.ps1`. The `Verb-Noun` base follows
   the script naming convention, and `.Tests.ps1` supports Pester discovery.
-- **PSMux companion.** Custom `--profile` packages can provide an adjacent
-  `psmux-init.ps1`. The installer uses `Psmux-Init.ps1` for the deployed file
-  on Windows and for installations from the repository. For custom packages on
-  other platforms, it uses `psmux-init.ps1`.
+- **Legacy PSMux companion.** For custom `--profile` packages, the installer
+  first looks for `Initialize-PsmuxWorkspace.ps1` beside the profile. It also
+  supports packages that supply only `psmux-init.ps1`, installing that file
+  as `Psmux-Init.ps1` on Windows and `psmux-init.ps1` on other platforms.

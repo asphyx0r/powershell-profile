@@ -30,7 +30,7 @@ BeforeAll {
 
 Describe 'Garde non interactif psmux-init' {
     It 'applique les cas communs de démarrage interactif au compagnon déployé seul' {
-        $companionCopy = Join-Path $TestDrive 'Psmux-Init.ps1'
+        $companionCopy = Join-Path $TestDrive 'Initialize-PsmuxWorkspace.ps1'
         Copy-Item -LiteralPath $script:PsmuxInitPathUnderTest -Destination $companionCopy
         $probe = Join-Path $PSScriptRoot 'Invoke-InteractiveStartupProbe.ps1'
         $output = & $script:PwshExecutable -NoProfile -NonInteractive -File $probe `
@@ -234,6 +234,29 @@ Describe 'Orchestration psmux robuste' {
         Mock Get-PsmuxInitContext { $script:Prerequisites }
     }
 
+    It 'traite le workspace sans réglages (main <Main>, codex <Codex>)' -ForEach @(
+        @{ Main = $true; Codex = $true; WarningPattern = $null }
+        @{ Main = $true; Codex = $false; WarningPattern = 'codex' }
+        @{ Main = $false; Codex = $true; WarningPattern = 'main.+Microsoft\.PowerShell_profile\.local\.ps1' }
+        @{ Main = $false; Codex = $false; WarningPattern = 'main.+Microsoft\.PowerShell_profile\.local\.ps1' }
+    ) {
+        $script:ExistingSessions = @{ main = $Main; codex = $Codex }
+        Mock Test-PsmuxSession { $script:ExistingSessions[$Name] }
+        Mock Invoke-PsmuxCommand { throw "Commande inattendue : $ArgumentList" }
+        Mock Invoke-PsmuxCommand {} -ParameterFilter {
+            $ExecutablePath -eq 'C:\resolved\psmux.exe' -and $Interactive -and ($ArgumentList -join ' ') -eq 'attach -t main'
+        }
+        Invoke-PsmuxInitialization -WarningVariable warnings
+        if ($WarningPattern) {
+            @($warnings) | Should -HaveCount 1
+            $warnings[0].Message | Should -Match $WarningPattern
+        }
+        else { $warnings | Should -BeNullOrEmpty }
+        Should -Invoke Invoke-PsmuxCommand -Times ([int]$Main) -Exactly
+        Should -Invoke Get-PsmuxInitContext -Times 0 -Exactly
+        Should -Invoke Get-PsmuxInitApplicationPath -Times 0 -Exactly -ParameterFilter { $Name -eq 'codex' }
+    }
+
     It 'utilise exclusivement le chemin psmux résolu lorsque les sessions existent déjà' {
         Mock Test-PsmuxSession { $true }
         Mock Get-PsmuxInitContext { throw 'Les répertoires de création sont indisponibles' }
@@ -241,7 +264,7 @@ Describe 'Orchestration psmux robuste' {
             [pscustomobject]@{ ExitCode = 0; Output = @() }
         }
 
-        Invoke-PsmuxInitialization
+        Invoke-PsmuxInitialization @script:WorkspacePaths
 
         Should -Invoke Invoke-PsmuxCommand -Times 2 -Exactly -ParameterFilter {
             $ExecutablePath -eq 'C:\resolved\psmux.exe'
@@ -424,7 +447,7 @@ Describe 'Capture binaire PSMux' {
     It 'conserve le suffixe binaire exact après plusieurs rotations depuis le compagnon déployé seul' {
         $directory = Join-Path $captureRoot 'répertoire avec espaces'
         $null = New-Item -ItemType Directory -Path $directory
-        $companion = Join-Path $directory 'Psmux-Init.ps1'
+        $companion = Join-Path $directory 'Initialize-PsmuxWorkspace.ps1'
         Copy-Item -LiteralPath $script:PsmuxInitPathUnderTest -Destination $companion
         $legacy = Join-Path $directory 'codex.log'
         [System.IO.File]::WriteAllText($legacy, 'ancien')

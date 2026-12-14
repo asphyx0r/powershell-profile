@@ -539,7 +539,7 @@ function Get-CompanionFilePlan(
         throw "Required $description file does not exist: $SourcePath"
     }
     else {
-        Write-CliWarning "$([IO.Path]::GetFileName($SourcePath)) was not found and will not be installed: $SourcePath"
+        Write-CliWarning "$Label file was not found and will not be installed: $SourcePath"
     }
 
     $hash = if ($sourceExists) { Get-ValidatedScriptHash -Path $SourcePath }
@@ -599,13 +599,16 @@ function Get-ProfileInstallationPlan([pscustomobject] $Options, [string] $Target
     }
 
     $usesRepositoryProfile = Test-PathsEqual $sourcePath $repositoryProfilePath
-    $psmuxSourcePath = if ($usesRepositoryProfile) {
-        Join-Path $PSScriptRoot 'Initialize-PsmuxWorkspace.ps1'
+    $psmuxTargetName = 'Initialize-PsmuxWorkspace.ps1'
+    $companionDirectory = if ($usesRepositoryProfile) { $PSScriptRoot } else { $sourceDirectory }
+    $psmuxSourcePath = Join-Path $companionDirectory $psmuxTargetName
+    if (-not $usesRepositoryProfile -and -not (Test-Path -LiteralPath $psmuxSourcePath)) {
+        $legacySource = Join-Path $sourceDirectory 'psmux-init.ps1'
+        if (Test-Path -LiteralPath $legacySource -PathType Leaf) {
+            $psmuxSourcePath = $legacySource
+            $psmuxTargetName = if ($IsWindows) { 'Psmux-Init.ps1' } else { 'psmux-init.ps1' }
+        }
     }
-    else {
-        Join-Path $sourceDirectory 'psmux-init.ps1'
-    }
-    $psmuxTargetName = if ($IsWindows -or $usesRepositoryProfile) { 'Psmux-Init.ps1' } else { 'psmux-init.ps1' }
     $psmuxTargetPath = Join-Path $targetDirectory $psmuxTargetName
     $localName = 'Microsoft.PowerShell_profile.local.ps1'
     $otherScope = if ($Options.Target -ceq 'Current') { 'All' } else { 'Current' }

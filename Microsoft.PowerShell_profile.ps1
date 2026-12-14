@@ -1317,8 +1317,8 @@ function Start-PsmuxWorkspace {
     .SYNOPSIS
         Initialise le workspace psmux et rejoint la session principale.
     .DESCRIPTION
-        Exécute Psmux-Init.ps1 à côté du profil avec les réglages de $PsmuxWorkspace.
-        Sans réglages ou en cas d'échec, la console PowerShell reste disponible.
+        Exécute Initialize-PsmuxWorkspace.ps1 à côté du profil. Sans réglages locaux,
+        rejoint la session main si elle existe.
     #>
     [System.Diagnostics.CodeAnalysis.SuppressMessageAttribute(
         'PSUseShouldProcessForStateChangingFunctions',
@@ -1328,27 +1328,25 @@ function Start-PsmuxWorkspace {
     [CmdletBinding()]
     param()
 
-    if ($env:TMUX -or (Test-ProfileInsidePsmux) -or $PsmuxWorkspace -isnot [hashtable] -or
-        $PsmuxWorkspace.Count -eq 0) {
+    if ($env:TMUX -or (Test-ProfileInsidePsmux)) {
         return
     }
 
-    if (-not (Get-Command -Name psmux -CommandType Application -ErrorAction SilentlyContinue)) {
-        Write-Warning "L'exécutable psmux est introuvable dans PATH."
-        return
-    }
-    $psmuxInit = Join-Path -Path $PSScriptRoot -ChildPath 'Psmux-Init.ps1'
-    if (-not (Test-Path -LiteralPath $psmuxInit -PathType Leaf)) {
-        Write-Warning "Le compagnon PSMux est introuvable : '$psmuxInit'."
-        return
-    }
-
+    $psmuxInit = Join-Path -Path $PSScriptRoot -ChildPath 'Initialize-PsmuxWorkspace.ps1'
     try {
-        & $psmuxInit -Workspace $PsmuxWorkspace -ErrorAction Stop
+        if (-not (Test-Path -LiteralPath $psmuxInit -PathType Leaf -ErrorAction Stop)) {
+            Write-Warning "Le compagnon PSMux est introuvable : '$psmuxInit'."
+            return
+        }
+        if (-not (Get-Command -Name psmux -CommandType Application -ErrorAction SilentlyContinue)) {
+            Write-Warning "L'exécutable psmux est introuvable dans PATH."
+            return
+        }
+        & $psmuxInit -Workspace ($PsmuxWorkspace ?? @{}) -ErrorAction Stop
     }
     catch {
         $startupError = $_
-        Write-Warning "Impossible de démarrer psmux : $($startupError.Exception.Message)"
+        Write-Warning "Impossible de démarrer psmux avec '$psmuxInit' : $($startupError.Exception.Message)"
     }
 }
 
@@ -1388,6 +1386,11 @@ if ($env:POWERSHELL_PROFILE_DEBUG -eq '1') {
 
 # Démarrer automatiquement le workspace psmux uniquement depuis
 # un shell interactif extérieur à psmux.
-if (-not $env:TMUX) {
-    Start-PsmuxWorkspace
+if (-not $env:TMUX -and -not (Test-ProfileInsidePsmux)) {
+    if (Test-Path -LiteralPath 'Function:\Start-PsmuxWorkspace') {
+        Start-PsmuxWorkspace
+    }
+    else {
+        Write-Error -Message 'La fonction Start-PsmuxWorkspace est introuvable dans le profil.' -ErrorAction Continue
+    }
 }

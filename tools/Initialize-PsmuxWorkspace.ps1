@@ -539,7 +539,17 @@ function Invoke-PsmuxInitialization {
     $mainExists = Test-PsmuxSession -ExecutablePath $psmuxExecutablePath -Name 'main'
     $codexExists = Test-PsmuxSession -ExecutablePath $psmuxExecutablePath -Name 'codex'
 
-    if (-not $mainExists -or -not $codexExists) {
+    $hasWorkspacePaths = $MainToolsPath -or $CodexWorkspacePath -or $GDrivePath
+    if (-not $hasWorkspacePaths) {
+        if (-not $mainExists) {
+            Write-Warning "Impossible de créer main sans les chemins de Microsoft.PowerShell_profile.local.ps1."
+            return
+        }
+        if (-not $codexExists) {
+            Write-Warning "La session codex est absente. Rattachement à main."
+        }
+    }
+    elseif (-not $mainExists -or -not $codexExists) {
         $directories = [ordered]@{}
         if (-not $mainExists) {
             $directories.MainToolsPath = $MainToolsPath
@@ -567,9 +577,11 @@ function Invoke-PsmuxInitialization {
         }
     }
 
-    $null = Invoke-PsmuxCommand `
-        -ExecutablePath $psmuxExecutablePath `
-        -ArgumentList @('select-window', '-t', 'main:git')
+    if ($hasWorkspacePaths) {
+        $null = Invoke-PsmuxCommand `
+            -ExecutablePath $psmuxExecutablePath `
+            -ArgumentList @('select-window', '-t', 'main:git')
+    }
 
     Invoke-PsmuxCommand `
         -ExecutablePath $psmuxExecutablePath `

@@ -359,7 +359,8 @@ Describe 'Déploiement isolé du profil' {
         else { 'Microsoft.PowerShell_profile.ps1', 'tools/Initialize-PsmuxWorkspace.ps1' }
         $sourceNames += $localName
         $targetProfile = if ($Scope -eq 'All') { 'profile.ps1' } else { 'Microsoft.PowerShell_profile.ps1' }
-        $targetNames = @($targetProfile, 'Psmux-Init.ps1', $localName)
+        $targetCompanion = if ($Custom) { 'Psmux-Init.ps1' } else { 'Initialize-PsmuxWorkspace.ps1' }
+        $targetNames = @($targetProfile, $targetCompanion, $localName)
         $mark = [Text.Encoding]::UTF8.GetBytes("[ZoneTransfer]`r`nZoneId=3`r`n")
         $oldMark = [Text.Encoding]::UTF8.GetBytes("[ZoneTransfer]`nZoneId=4`n")
         for ($i = 0; $i -lt $sourceNames.Count; $i++) {
@@ -514,7 +515,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
     It 'restaure le compagnon depuis la sauvegarde effectivement retenue après une collision' -Skip:(-not $IsWindows) {
         $null = New-Item -ItemType Directory -Path $script:Destination
         $profilePath = Join-Path $script:Destination 'profile.ps1'
-        $companion = Join-Path $script:Destination 'Psmux-Init.ps1'
+        $companion = Join-Path $script:Destination 'Initialize-PsmuxWorkspace.ps1'
         [IO.File]::WriteAllText($profilePath, '# profil')
         [IO.File]::WriteAllText($companion, '# compagnon précédent')
         Initialize-InstallInterleaving 'Publish-StagedProfileFile' {
@@ -528,7 +529,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         $result.Text | Should -Not -Match 'Rollback failed'
         [IO.File]::ReadAllText($profilePath) | Should -BeExactly '# profil'
         [IO.File]::ReadAllText($companion) | Should -BeExactly '# compagnon précédent'
-        $backups = @(Get-ChildItem -LiteralPath $script:Destination -Filter 'Psmux-Init.ps1.bak-*')
+        $backups = @(Get-ChildItem -LiteralPath $script:Destination -Filter 'Initialize-PsmuxWorkspace.ps1.bak-*')
         $backups.Count | Should -Be 1
         [IO.File]::ReadAllText($backups[0].FullName) | Should -BeExactly '# fichier concurrent'
     }
@@ -536,7 +537,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
     It 'restaure la paire si la première lecture du profil publié échoue temporairement' -Skip:(-not $IsWindows) {
         $null = New-Item -ItemType Directory -Path $script:Destination
         $profilePath = Join-Path $script:Destination 'profile.ps1'
-        $companion = Join-Path $script:Destination 'Psmux-Init.ps1'
+        $companion = Join-Path $script:Destination 'Initialize-PsmuxWorkspace.ps1'
         [IO.File]::WriteAllText($profilePath, '# ancien profil')
         [IO.File]::WriteAllBytes("${profilePath}:Note", [byte[]](9, 0, 7))
         [IO.File]::SetAttributes($profilePath, [IO.FileAttributes]::Hidden)
@@ -625,7 +626,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         -Skip:(-not $IsWindows) -ForEach @(@{ Edit = 'content' }, @{ Edit = 'stream' }) {
         $null = New-Item -ItemType Directory -Path $script:Destination
         $target = Join-Path $script:Destination 'profile.ps1'
-        $companion = Join-Path $script:Destination 'Psmux-Init.ps1'
+        $companion = Join-Path $script:Destination 'Initialize-PsmuxWorkspace.ps1'
         [IO.File]::WriteAllText($target, '# profil')
         [IO.File]::WriteAllText($companion, '# compagnon précédent')
         $action = if ($Edit -eq 'content') { { [IO.File]::WriteAllText($Change.Path, '# édition concurrente') } }
@@ -636,7 +637,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         finally { $lock.Dispose() }
         $result.Code | Should -Be 1
         $result.Text | Should -Match 'Rollback failed'
-        $backup = Get-ChildItem -LiteralPath $script:Destination -Filter 'Psmux-Init.ps1.bak-*'
+        $backup = Get-ChildItem -LiteralPath $script:Destination -Filter 'Initialize-PsmuxWorkspace.ps1.bak-*'
         [IO.File]::ReadAllText($backup.FullName) | Should -BeExactly '# compagnon précédent'
         $result.Text | Should -Match ([regex]::Escape($backup.FullName))
         if ($Edit -eq 'content') {
@@ -649,7 +650,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         -Skip:(-not $IsWindows) {
         $null = New-Item -ItemType Directory -Path $script:Destination
         $target = Join-Path $script:Destination 'profile.ps1'
-        $companion = Join-Path $script:Destination 'Psmux-Init.ps1'
+        $companion = Join-Path $script:Destination 'Initialize-PsmuxWorkspace.ps1'
         [IO.File]::WriteAllText($target, '# profil')
         [IO.File]::WriteAllText($companion, '# compagnon précédent')
         Initialize-InstallInterleaving 'Restore-ProfileBackup' {
@@ -660,8 +661,8 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         finally { $lock.Dispose() }
         $result.Code | Should -Be 1
         [IO.File]::ReadAllText($companion) | Should -BeExactly '# édition concurrente'
-        $backup = Get-ChildItem -LiteralPath $script:Destination -Filter 'Psmux-Init.ps1.bak-*'
-        $captured = Get-ChildItem -LiteralPath $script:Destination -Filter 'Psmux-Init.ps1.recovery-*'
+        $backup = Get-ChildItem -LiteralPath $script:Destination -Filter 'Initialize-PsmuxWorkspace.ps1.bak-*'
+        $captured = Get-ChildItem -LiteralPath $script:Destination -Filter 'Initialize-PsmuxWorkspace.ps1.recovery-*'
         [IO.File]::ReadAllText($backup.FullName) | Should -BeExactly '# compagnon précédent'
         (Get-FileHash -LiteralPath $captured.FullName).Hash |
             Should -Be (Get-FileHash -LiteralPath (Join-Path $script:RepoRoot 'tools/Initialize-PsmuxWorkspace.ps1')).Hash
@@ -674,7 +675,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         -Skip:(-not $IsWindows) {
         $null = New-Item -ItemType Directory -Path $script:Destination
         $profilePath = Join-Path $script:Destination 'profile.ps1'
-        $companion = Join-Path $script:Destination 'Psmux-Init.ps1'
+        $companion = Join-Path $script:Destination 'Initialize-PsmuxWorkspace.ps1'
         [IO.File]::WriteAllText($profilePath, '# ancien profil')
         Initialize-InstallInterleaving 'Restore-ProfileBackup' {
             [IO.File]::WriteAllText($Change.Path, '# édition concurrente')
@@ -686,7 +687,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         $manual = ($result.Text -split [Environment]::NewLine | Where-Object { $_ -match 'Manual recovery' }) -join ' '
         $manual | Should -Match 'initially absent target was recreated'
         $manual | Should -Match 'Original backup: none created'
-        $capture = @(Get-ChildItem -LiteralPath $script:Destination -Filter 'Psmux-Init.ps1.recovery-*')
+        $capture = @(Get-ChildItem -LiteralPath $script:Destination -Filter 'Initialize-PsmuxWorkspace.ps1.recovery-*')
         $capture.Count | Should -Be 1
         foreach ($path in $profilePath, $companion, $capture[0].FullName) {
             $manual | Should -Match ([regex]::Escape($path))
@@ -707,7 +708,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         $installer = Join-Path $toolDir 'Install-Profile.ps1'
         $profileFile = Join-Path $script:Destination 'Microsoft.PowerShell_profile.ps1'
         $src = Join-Path $toolDir 'Initialize-PsmuxWorkspace.ps1'
-        $dest = Join-Path $script:Destination 'Psmux-Init.ps1'
+        $dest = Join-Path $script:Destination 'Initialize-PsmuxWorkspace.ps1'
         Set-Content -LiteralPath $profileFile -Value '# profil en place'
         Set-Content -LiteralPath (Join-Path $script:Destination 'Microsoft.PowerShell_profile.local.ps1') -Value '# réglages en place'
         Set-Content -LiteralPath $src -Value '# nouveau compagnon'
@@ -731,7 +732,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         $result.Text | Should -Not -Match 'overwrite the existing profile'
         Get-Content -LiteralPath $dest | Should -BeExactly '# nouveau compagnon'
         if ($Existing) {
-            $backup = Get-ChildItem -LiteralPath $script:Destination -Filter 'Psmux-Init.ps1.bak-*'
+            $backup = Get-ChildItem -LiteralPath $script:Destination -Filter 'Initialize-PsmuxWorkspace.ps1.bak-*'
             Get-Content -LiteralPath $backup.FullName | Should -BeExactly '# ancien compagnon'
         }
         @(Get-ChildItem -LiteralPath $script:Destination -Filter 'Microsoft.PowerShell_profile.ps1.bak-*').Count | Should -Be 0
@@ -770,7 +771,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         @{ Answer = 'n' }; @{ Answer = 'Y' }; @{ Answer = '--force' }
     ) {
         $null = New-Item -ItemType Directory -Path $script:Destination
-        $names = @('profile.ps1', 'Psmux-Init.ps1')
+        $names = @('profile.ps1', 'Initialize-PsmuxWorkspace.ps1')
         foreach ($name in $names) {
             $path = Join-Path $script:Destination $name
             Set-Content -LiteralPath $path -Value "# ancien $name"
@@ -805,7 +806,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
 
     It 'restaure les deux fichiers protégés si Windows refuse le remplacement du profil' -Skip:(-not $IsWindows) {
         $null = New-Item -ItemType Directory -Path $script:Destination
-        $paths = @('profile.ps1', 'Psmux-Init.ps1') | ForEach-Object { Join-Path $script:Destination $_ }
+        $paths = @('profile.ps1', 'Initialize-PsmuxWorkspace.ps1') | ForEach-Object { Join-Path $script:Destination $_ }
         $original = foreach ($path in $paths) {
             Set-Content -LiteralPath $path -Value "# $path"
             (Get-Item -LiteralPath $path).IsReadOnly = $true
@@ -850,7 +851,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         $companionHash = (Get-FileHash -LiteralPath (Join-Path $script:RepoRoot 'tools/Initialize-PsmuxWorkspace.ps1')).Hash
         (Get-FileHash -LiteralPath (Join-Path $script:Destination $ProfileName)).Hash |
             Should -Be $profileHash
-        (Get-FileHash -LiteralPath (Join-Path $script:Destination 'Psmux-Init.ps1')).Hash | Should -Be $companionHash
+        (Get-FileHash -LiteralPath (Join-Path $script:Destination 'Initialize-PsmuxWorkspace.ps1')).Hash | Should -Be $companionHash
         $localName = 'Microsoft.PowerShell_profile.local.ps1'
         (Get-FileHash -LiteralPath (Join-Path $script:Destination $localName)).Hash |
             Should -Be (Get-FileHash -LiteralPath (Join-Path $script:RepoRoot $localName)).Hash
@@ -894,12 +895,13 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         }
     }
 
-    It 'installe un profil personnalisé avec ou sans compagnon (<HasCompanion>)' -ForEach @(
-        @{ HasCompanion = $true }
-        @{ HasCompanion = $false }
+    It 'installe un profil personnalisé avec ou sans compagnon (<Name>)' -ForEach @(
+        @{ Name = 'Initialize-PsmuxWorkspace.ps1'; HasCompanion = $true }
+        @{ Name = 'psmux-init.ps1'; HasCompanion = $true }
+        @{ Name = 'Initialize-PsmuxWorkspace.ps1'; HasCompanion = $false }
     ) {
         $customProfile = Join-Path $caseDirectory 'custom.ps1'
-        $customCompanion = Join-Path $caseDirectory 'psmux-init.ps1'
+        $customCompanion = Join-Path $caseDirectory $Name
         Set-Content -LiteralPath $customProfile -Value '# Profil personnalisé'
         if ($HasCompanion) {
             Set-Content -LiteralPath $customCompanion -Value '# Compagnon personnalisé'
@@ -911,7 +913,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         (Get-FileHash -LiteralPath (Join-Path $script:Destination 'profile.ps1')).Hash |
             Should -Be (Get-FileHash -LiteralPath $customProfile).Hash
         (Join-Path $script:Destination 'Microsoft.PowerShell_profile.local.ps1') | Should -Not -Exist
-        $targetCompanion = Join-Path $script:Destination 'psmux-init.ps1'
+        $targetCompanion = Join-Path $script:Destination $Name
         if ($HasCompanion) {
             (Get-FileHash -LiteralPath $targetCompanion).Hash | Should -Be (Get-FileHash -LiteralPath $customCompanion).Hash
         }
@@ -942,7 +944,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
     }
 
     It 'protège le profil existant lorsque le chemin du compagnon est un répertoire' {
-        $companionDirectory = Join-Path $script:Destination 'Psmux-Init.ps1'
+        $companionDirectory = Join-Path $script:Destination 'Initialize-PsmuxWorkspace.ps1'
         $null = New-Item -ItemType Directory -Path $companionDirectory
         $existingProfile = Join-Path $script:Destination 'Microsoft.PowerShell_profile.ps1'
         Set-Content -LiteralPath $existingProfile -Value '# Profil existant'
@@ -960,7 +962,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         @{ Response = 'Y'; ExitCode = 0 }
     ) {
         $null = New-Item -ItemType Directory -Path $script:Destination
-        $existingCompanion = Join-Path $script:Destination 'Psmux-Init.ps1'
+        $existingCompanion = Join-Path $script:Destination 'Initialize-PsmuxWorkspace.ps1'
         Set-Content -LiteralPath $existingCompanion -Value '# Compagnon existant'
         Set-Content -LiteralPath (Join-Path $caseDirectory 'confirmation.txt') -Value $Response -NoNewline
         $result = & $script:PwshExecutable -NoProfile -NonInteractive -File $script:InstallHarness `
@@ -976,7 +978,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         }
         else {
             $targetProfile | Should -Exist
-            $backup = Get-ChildItem -LiteralPath $script:Destination -Filter 'Psmux-Init.ps1.bak-*'
+            $backup = Get-ChildItem -LiteralPath $script:Destination -Filter 'Initialize-PsmuxWorkspace.ps1.bak-*'
             Get-Content -LiteralPath $backup.FullName | Should -BeExactly '# Compagnon existant'
         }
     }
@@ -987,7 +989,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
     ) {
         $null = New-Item -ItemType Directory -Path $script:Destination
         $existingProfile = Join-Path $script:Destination 'Microsoft.PowerShell_profile.ps1'
-        $existingCompanion = Join-Path $script:Destination 'Psmux-Init.ps1'
+        $existingCompanion = Join-Path $script:Destination 'Initialize-PsmuxWorkspace.ps1'
         $localName = 'Microsoft.PowerShell_profile.local.ps1'
         $localTarget = Join-Path $script:Destination $localName
         Set-Content -LiteralPath $existingProfile -Value '# Profil existant'

@@ -644,7 +644,8 @@ Describe 'Démarrage du profil interactif complet' {
         $fixtureProfile = Join-Path $caseDirectory 'Microsoft.PowerShell_profile.ps1'
         Copy-Item -LiteralPath $script:ProfilePathUnderTest -Destination $fixtureProfile
         $script:FixtureLocalProfile = Join-Path $caseDirectory 'Microsoft.PowerShell_profile.local.ps1'
-        $script:FixtureCompanion = Join-Path $caseDirectory 'Psmux-Init.ps1'
+        $script:FixtureCompanion = Join-Path $caseDirectory 'Initialize-PsmuxWorkspace.ps1'
+        Set-Content -LiteralPath $script:FixtureCompanion -Value 'param([hashtable] $Workspace)'
         $shell = [powershell]::Create()
         $shell.Runspace.SessionStateProxy.SetVariable('fixtureProfile', $fixtureProfile)
         $shell.Runspace.SessionStateProxy.SetVariable('moduleQueries', [Collections.Generic.List[string]]::new())
@@ -793,13 +794,14 @@ Describe 'Démarrage du profil interactif complet' {
 
     It 'nomme <Missing> absent et rend le prompt après le chargement' -ForEach @(
         @{ Missing = 'psmux'; Diagnostic = '(?i)psmux.+PATH' }
-        @{ Missing = 'Psmux-Init.ps1'; Diagnostic = 'Psmux-Init\.ps1' }
+        @{ Missing = 'Initialize-PsmuxWorkspace.ps1'; Diagnostic = 'Initialize-PsmuxWorkspace\.ps1' }
     ) {
         Set-Content -LiteralPath $script:FixtureLocalProfile -Value '$PsmuxWorkspace = @{ MainToolsPath = ''test'' }'
         $shell.Runspace.SessionStateProxy.SetVariable('missingPsmux', ($Missing -eq 'psmux'))
         if ($Missing -eq 'psmux') {
             Set-Content -LiteralPath $script:FixtureCompanion -Value 'throw ''compagnon appelé malgré le binaire absent'''
         }
+        else { Remove-Item -LiteralPath $script:FixtureCompanion }
         $null = $shell.AddScript({ . $fixtureProfile; prompt })
         @($shell.Invoke()) | Should -Not -BeNullOrEmpty
         $shell.Streams.Warning | Should -HaveCount 1
@@ -807,17 +809,46 @@ Describe 'Démarrage du profil interactif complet' {
         $shell.Streams.Error | Should -BeNullOrEmpty
     }
 
-    It 'reste silencieux si le workspace est vide même sans binaire ni compagnon' {
-        Set-Content -LiteralPath $script:FixtureLocalProfile -Value '$PsmuxWorkspace = @{}'
-        $shell.Runspace.SessionStateProxy.SetVariable('missingPsmux', $true)
-        $null = $shell.AddScript({ . $fixtureProfile; prompt })
-        @($shell.Invoke()) | Should -Not -BeNullOrEmpty
+    It 'appelle le compagnon une fois au démarrage puis une fois sur demande sans configuration locale' {
+        Set-Content -LiteralPath $script:FixtureCompanion -Value 'param([hashtable] $Workspace) $Workspace.Count'
+        $null = $shell.AddScript({ . $fixtureProfile; Start-PsmuxWorkspace })
+        @($shell.Invoke()) | Should -Be @(0, 0)
         $shell.Streams.Warning | Should -BeNullOrEmpty
         $shell.Streams.Error | Should -BeNullOrEmpty
     }
 
-    It 'ignore le démarrage sans profil local et tolère les modules absents' {
+    It 'signale la fonction absente et laisse la console disponible' {
+        Set-Content -LiteralPath $script:FixtureLocalProfile -Value 'Remove-Item -LiteralPath Function:\Start-PsmuxWorkspace'
+        $null = $shell.AddScript({ . $fixtureProfile; 'console disponible' })
+        @($shell.Invoke()) | Should -Be @('console disponible')
+        $shell.Streams.Error | Should -HaveCount 1
+        $shell.Streams.Error[0].Exception.Message | Should -Match 'fonction Start-PsmuxWorkspace'
+    }
+
+    It 'signale le compagnon illisible et laisse la console disponible' -Skip:(-not $IsWindows) {
+        $locked = [IO.File]::Open($script:FixtureCompanion, 'Open', 'Read', 'None')
+        try {
+            $null = $shell.AddScript({ . $fixtureProfile; 'console disponible' })
+            @($shell.Invoke()) | Should -Be @('console disponible')
+        }
+        finally { $locked.Dispose() }
+        $shell.Streams.Warning | Should -HaveCount 1
+        $shell.Streams.Warning[0].Message | Should -Match 'Initialize-PsmuxWorkspace\.ps1'
+        $shell.Streams.Error | Should -BeNullOrEmpty
+    }
+
+    It 'évite le démarrage automatique et manuel dans une session psmux (<Marker>)' -ForEach @(
+        @{ Marker = 'TMUX' }; @{ Marker = 'PSMUX_ACTIVE' }; @{ Marker = 'PSMUX_SESSION' }
+    ) {
+        [Environment]::SetEnvironmentVariable($Marker, '1')
         Set-Content -LiteralPath $script:FixtureCompanion -Value 'throw ''démarrage inattendu'''
+        $null = $shell.AddScript({ . $fixtureProfile; Start-PsmuxWorkspace })
+        $shell.Invoke() | Should -BeNullOrEmpty
+        $shell.Streams.Warning | Should -BeNullOrEmpty
+        $shell.Streams.Error | Should -BeNullOrEmpty
+    }
+
+    It 'tolère les modules absents' {
         $null = $shell.AddScript({ . $fixtureProfile; $moduleQueries })
         $queries = @($shell.Invoke())
         $queries | Should -Contain 'PSReadLine/True'
