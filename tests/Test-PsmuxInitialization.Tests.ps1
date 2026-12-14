@@ -178,6 +178,28 @@ Describe 'Validation des prérequis avant mutation' -Tag 'PrePush' {
         }
     }
 
+    It 'lance le Codex résolu lorsque le PATH du panneau désigne une autre copie' {
+        $script:SelectedCodex = Join-Path $TestDrive "outil d'équipe.ps1"
+        Set-Content -LiteralPath $script:SelectedCodex -Value "'chemin résolu'"
+        Set-Content -LiteralPath (Join-Path $TestDrive 'codex.ps1') -Value "'autre chemin'"
+        Mock Get-PsmuxInitApplicationPath { $script:SelectedCodex } -ParameterFilter { $Name -eq 'codex' }
+        Mock Test-PsmuxSession { $Name -eq 'main' }
+        Mock Invoke-PsmuxCommand {
+            if ($ArgumentList[0] -eq 'send-keys') { $script:PaneLaunch = $ArgumentList[3] }
+            [pscustomobject]@{ ExitCode = 0; Output = @('%1') }
+        }
+        Invoke-PsmuxInitialization -CodexWorkspacePath $TestDrive
+        $savedPath = $env:PATH
+        try {
+            $env:PATH = "$TestDrive$([IO.Path]::PathSeparator)$savedPath"
+            (Get-Command -Name codex.ps1 -CommandType ExternalScript | Select-Object -First 1).Path |
+                Should -Be (Join-Path $TestDrive 'codex.ps1')
+            $launchArgs = @($script:PaneLaunch.Split(' ') | Select-Object -Skip 1)
+            & pwsh @launchArgs | Should -Be 'chemin résolu'
+        }
+        finally { $env:PATH = $savedPath }
+    }
+
     It 'refuse un chemin de capture impropre avant de créer main ou codex' {
         $paths = @{ MainToolsPath = $TestDrive; CodexWorkspacePath = $TestDrive; GDrivePath = $TestDrive }
         { Invoke-PsmuxInitialization @paths -EnableCodexCapture $true -LogDirectory '..\journal' } |

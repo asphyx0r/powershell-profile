@@ -457,6 +457,9 @@ function Invoke-PsmuxCodexSessionSetup {
         [Parameter(Mandatory)]
         [pscustomobject] $Prerequisites,
 
+        [Parameter(Mandatory)]
+        [string] $CodexExecutablePath,
+
         [string] $CaptureCommand
     )
 
@@ -499,10 +502,13 @@ function Invoke-PsmuxCodexSessionSetup {
                 -ArgumentList @('pipe-pane', '-t', $agentTarget, '-o', $CaptureCommand)
         }
 
-        # Le binaire a été résolu avant toute mutation ; le nom reste portable entre shells de pane.
+        # Le shell du panneau peut avoir un PATH différent. Transmettre le chemin comme littéral PowerShell.
+        $literal = $CodexExecutablePath.Replace("'", "''")
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("& '$literal'"))
+        $launch = "pwsh -NoLogo -NoProfile -EncodedCommand $encoded"
         $null = Invoke-PsmuxCommand `
             -ExecutablePath $Prerequisites.PsmuxExecutablePath `
-            -ArgumentList @('send-keys', '-t', $agentTarget, 'codex', 'Enter')
+            -ArgumentList @('send-keys', '-t', $agentTarget, $launch, 'Enter')
     }
     catch {
         $creationError = $_
@@ -542,7 +548,7 @@ function Invoke-PsmuxInitialization {
         }
         $directories.CodexWorkspacePath = $CodexWorkspacePath
         if (-not $codexExists) {
-            $null = Get-PsmuxInitApplicationPath -Name 'codex' `
+            $codexPath = Get-PsmuxInitApplicationPath -Name 'codex' `
                 -MissingMessage 'Codex est introuvable dans PATH. Aucune session Codex ne sera créée.'
         }
         $prerequisites = Get-PsmuxInitContext -PsmuxExecutablePath $psmuxExecutablePath -Directories $directories
@@ -557,7 +563,8 @@ function Invoke-PsmuxInitialization {
             Invoke-PsmuxMainSessionSetup -Prerequisites $prerequisites
         }
         if (-not $codexExists) {
-            Invoke-PsmuxCodexSessionSetup -Prerequisites $prerequisites -CaptureCommand $captureCommand
+            Invoke-PsmuxCodexSessionSetup -Prerequisites $prerequisites -CodexExecutablePath $codexPath `
+                -CaptureCommand $captureCommand
         }
     }
 
