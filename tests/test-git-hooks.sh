@@ -24,7 +24,7 @@ expect_refusal() {
 }
 
 main() {
-	local green red environment variable
+	local green red environment variable legacy
 	environment=$(git rev-parse --local-env-vars)
 	while IFS= read -r variable; do unset "${variable}"; done <<<"${environment}"
 	git init --quiet --bare --initial-branch=main "${scratch}/remote.git"
@@ -80,6 +80,23 @@ POWERSHELL
 	printf 'Write-Output 1\n' >'Get-Value [sample].ps1'
 	expect_refusal 'PSUseConsistentWhitespace' git commit -qm 'test(git): check operator spacing'
 
+	expect_refusal 'PSUseConsistentWhitespace' bash .githooks/pre-commit "${green}"
+	printf 'Write-Output (1+1)\n' >tests/Get-DiffTest.ps1
+	git add -- tests/Get-DiffTest.ps1
+	git --literal-pathspecs restore --staged -- 'Get-Value [sample].ps1'
+	expect_refusal 'PSUseConsistentWhitespace' bash .githooks/pre-commit "${green}"
+	git restore --staged -- tests/Get-DiffTest.ps1
+
+	printf '%s\n' 'Write-Output (1+1)' 'Write-Output 1' 'Write-Output 2' 'Write-Output 3' >legacy.ps1
+	git add -- legacy.ps1
+	legacy=$(git write-tree)
+	git mv -- legacy.ps1 renamed.ps1
+	bash .githooks/pre-commit "${legacy}"
+	printf 'Write-Output (2+2)\n' >>renamed.ps1
+	git add -- renamed.ps1
+	expect_refusal 'PSUseConsistentWhitespace' bash .githooks/pre-commit "${legacy}"
+	git rm -fq -- renamed.ps1
+
 	printf 'Write-Output 2\n' >'Get-Value [sample].ps1'
 	git --literal-pathspecs add -- 'Get-Value [sample].ps1'
 	expect_refusal 'type(scope)' git commit -qm 'invalid message'
@@ -90,7 +107,10 @@ POWERSHELL
 	red=$(git rev-parse HEAD)
 
 	git switch --quiet --detach "${green}"
-	GIT_DIR=.git GIT_INDEX_FILE=.git/index git push --quiet origin "${green}:refs/heads/green"
+	GIT_DIR=.git GIT_INDEX_FILE=.git/index git push --quiet origin \
+		"${green}:refs/heads/green" "${green}:refs/heads/equivalent" >"${scratch}/push.log" 2>&1
+	[[ "$(grep -c '^Testing ' "${scratch}/push.log")" == 1 ]]
+	[[ "$(git --git-dir="${scratch}/remote.git" rev-parse refs/heads/equivalent)" == "${green}" ]]
 	[[ "$(git --git-dir="${scratch}/remote.git" rev-parse refs/heads/green)" == "${green}" ]]
 	expect_refusal 'The PrePush tests must run and pass' git push origin "${green}:refs/heads/another" "${red}:refs/heads/red"
 	if git --git-dir="${scratch}/remote.git" show-ref --verify --quiet refs/heads/another ||

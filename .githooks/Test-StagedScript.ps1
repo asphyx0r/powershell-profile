@@ -4,18 +4,15 @@ param([Parameter(Mandatory)] [string] $PathList)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$settings = Join-Path $root 'tools/ProfileValidationAnalyzerSettings.psd1'
+$settings = Import-PowerShellDataFile -LiteralPath (Join-Path $root 'tools/ProfileValidationAnalyzerSettings.psd1')
 $versions = Import-PowerShellDataFile -LiteralPath (Join-Path $root 'tools/ProfileValidationModuleVersions.psd1')
 Import-Module -Name PSScriptAnalyzer -RequiredVersion $versions.PSScriptAnalyzer
-$formatSettings = @{
-    IncludeRules = @('PSUseConsistentWhitespace')
-    Rules = @{
-        PSUseConsistentWhitespace = @{
-            Enable = $true
-            CheckOperator = $true
-            CheckPipe = $true
-            IgnoreAssignmentOperatorInsideHashTable = $true
-        }
+$settings.Rules = @{
+    PSUseConsistentWhitespace = @{
+        Enable = $true
+        CheckOperator = $true
+        CheckPipe = $true
+        IgnoreAssignmentOperatorInsideHashTable = $true
     }
 }
 
@@ -30,8 +27,6 @@ foreach ($file in $files) {
     }
 
     $analyzerPath = [WildcardPattern]::Escape($path)
-    $diagnostics = @(Invoke-ScriptAnalyzer -Path $analyzerPath -Settings $settings |
-        Where-Object { $_.Severity -in 'ParseError', 'Error', 'Warning' })
     $changedLines = [Collections.Generic.HashSet[int]]::new()
     foreach ($hunk in [IO.File]::ReadLines("$path.hunks")) {
         $start, $count = $hunk.Split(',')
@@ -40,8 +35,11 @@ foreach ($file in $files) {
             $null = $changedLines.Add($number)
         }
     }
-    $diagnostics += @(Invoke-ScriptAnalyzer -Path $analyzerPath -Settings $formatSettings |
-        Where-Object { $changedLines.Contains($_.Line) })
+    $diagnostics = @(Invoke-ScriptAnalyzer -Path $analyzerPath -Settings $settings |
+        Where-Object {
+            if ($_.RuleName -eq 'PSUseConsistentWhitespace') { $changedLines.Contains($_.Line) }
+            else { $_.Severity -in 'ParseError', 'Error', 'Warning' }
+        })
     foreach ($diagnostic in $diagnostics) {
         [Console]::Error.WriteLine("${file}:$($diagnostic.Line) $($diagnostic.RuleName): $($diagnostic.Message)")
     }

@@ -2,8 +2,11 @@
 set -euo pipefail
 
 # Git supplies the destination ref even for pushes from a detached HEAD or raw SHA.
+declare -A tested=()
 while read -r local_ref revision remote_ref _; do
 	[[ "${remote_ref}" == refs/heads/* && "${local_ref}" != '(delete)' && ! "${revision}" =~ ^0+$ ]] || continue
+	[[ -z "${tested[${revision}]:-}" ]] || continue
+	tested[${revision}]=1
 	(
 		snapshot=$(mktemp -d)
 		trap 'rm -rf -- "${snapshot}"' EXIT

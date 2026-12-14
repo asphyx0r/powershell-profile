@@ -5,21 +5,31 @@ snapshot=$(mktemp -d)
 trap 'rm -rf -- "${snapshot}"' EXIT
 
 main() {
-	local file
+	local file status previous
+	local paths=()
+	local base=()
+	if (($#)); then base=("$(git rev-parse --verify "$1^{tree}")"); fi
 	local scripts=(':(icase)*.ps1' ':(icase)*.psm1' ':(icase)*.psd1')
-	git -c core.whitespace=trailing-space,tab-in-indent diff --cached --check -- "${scripts[@]}"
-	git diff --cached --name-only --diff-filter=ACMRT -z -- "${scripts[@]}" >"${snapshot}/paths"
-	[[ -s "${snapshot}/paths" ]] || return 0
+	git -c core.whitespace=trailing-space,tab-in-indent diff --cached --find-renames "${base[@]}" --check -- "${scripts[@]}"
+	git diff --cached --find-renames "${base[@]}" --name-status --diff-filter=AMRT -z -- "${scripts[@]}" >"${snapshot}/changes"
+	[[ -s "${snapshot}/changes" ]] || return 0
 	mkdir -p -- "${snapshot}/tree/"{.githooks,tools}
 
-	# Read raw blobs from Git's active index, including partial and path-only commits.
-	while IFS= read -r -d '' file; do
+	# Keep both rename paths so a move does not turn old whitespace into added lines.
+	while IFS= read -r -d '' status && IFS= read -r -d '' file; do
+		paths=("${file}")
+		if [[ "${status}" == R* ]]; then
+			previous=${file}
+			IFS= read -r -d '' file
+			paths=("${previous}" "${file}")
+		fi
+		printf '%s\0' "${file}" >>"${snapshot}/paths"
 		if [[ "${file}" == */* ]]; then mkdir -p -- "${snapshot}/tree/${file%/*}"; fi
 		git cat-file blob ":${file}" >"${snapshot}/tree/${file}"
-		git --literal-pathspecs diff --cached --no-ext-diff --no-textconv --no-color --no-renames \
-			--unified=0 --inter-hunk-context=0 -- "${file}" |
+		git --literal-pathspecs diff --cached "${base[@]}" --no-ext-diff --no-textconv --no-color --find-renames \
+			--unified=0 --inter-hunk-context=0 -- "${paths[@]}" |
 			sed -nE 's/^@@ -[^ ]+ \+([^ ]+) @@.*/\1/p' >"${snapshot}/tree/${file}.hunks"
-	done <"${snapshot}/paths"
+	done <"${snapshot}/changes"
 	for file in .githooks/Test-StagedScript.ps1 tools/ProfileValidation{AnalyzerSettings,ModuleVersions}.psd1; do
 		git cat-file blob ":${file}" >"${snapshot}/tree/${file}"
 	done
