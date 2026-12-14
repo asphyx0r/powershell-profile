@@ -470,7 +470,7 @@ function Invoke-PsmuxCodexSessionSetup {
             -ArgumentList @(
                 'new-session', '-d', '-P', '-s', 'codex', '-n', 'agent',
                 '-x', '160', '-y', '45', '-c', $Prerequisites.CodexWorkspacePath,
-                '-F', '#{pane_id}'
+                '-F', '#{pane_id}', '--', (Get-Process -Id $PID).Path, '-NoLogo'
             )
         $created = $true
         $agentPane = ConvertTo-PsmuxPaneId `
@@ -502,10 +502,9 @@ function Invoke-PsmuxCodexSessionSetup {
                 -ArgumentList @('pipe-pane', '-t', $agentTarget, '-o', $CaptureCommand)
         }
 
-        # Le shell du panneau peut avoir un PATH différent. Transmettre le chemin comme littéral PowerShell.
-        $literal = $CodexExecutablePath.Replace("'", "''")
-        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("& '$literal'"))
-        $launch = "pwsh -NoLogo -NoProfile -EncodedCommand $encoded"
+        # Le premier panneau utilise le moteur courant. Échapper le chemin pour son invite PowerShell.
+        $literal = [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($CodexExecutablePath)
+        $launch = "& '$literal'"
         $null = Invoke-PsmuxCommand `
             -ExecutablePath $Prerequisites.PsmuxExecutablePath `
             -ArgumentList @('send-keys', '-t', $agentTarget, $launch, 'Enter')

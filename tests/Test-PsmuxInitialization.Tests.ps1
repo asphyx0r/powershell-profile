@@ -185,17 +185,20 @@ Describe 'Validation des prérequis avant mutation' -Tag 'PrePush' {
         Mock Get-PsmuxInitApplicationPath { $script:SelectedCodex } -ParameterFilter { $Name -eq 'codex' }
         Mock Test-PsmuxSession { $Name -eq 'main' }
         Mock Invoke-PsmuxCommand {
+            if ($ArgumentList[0] -eq 'new-session') {
+                $script:PaneExecutable = $ArgumentList[[array]::IndexOf($ArgumentList, '--') + 1]
+            }
             if ($ArgumentList[0] -eq 'send-keys') { $script:PaneLaunch = $ArgumentList[3] }
             [pscustomobject]@{ ExitCode = 0; Output = @('%1') }
         }
         Invoke-PsmuxInitialization -CodexWorkspacePath $TestDrive
         $savedPath = $env:PATH
         try {
-            $env:PATH = "$TestDrive$([IO.Path]::PathSeparator)$savedPath"
+            $env:PATH = $TestDrive
             (Get-Command -Name codex.ps1 -CommandType ExternalScript | Select-Object -First 1).Path |
                 Should -Be (Join-Path $TestDrive 'codex.ps1')
-            $launchArgs = @($script:PaneLaunch.Split(' ') | Select-Object -Skip 1)
-            & pwsh @launchArgs | Should -Be 'chemin résolu'
+            $script:PaneExecutable | Should -Be (Get-Process -Id $PID).Path
+            & $script:PaneExecutable -NoProfile -Command $script:PaneLaunch | Should -Be 'chemin résolu'
         }
         finally { $env:PATH = $savedPath }
     }
