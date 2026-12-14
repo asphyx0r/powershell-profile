@@ -4,16 +4,24 @@ BeforeAll {
             $InstallerPath $script:Destination (Split-Path -Parent $script:Destination) @Options 2>&1
         [pscustomobject]@{ Code = $LASTEXITCODE; Text = $output -join [Environment]::NewLine }
     }
-    function Initialize-InstallInterleaving([string] $Statement, [scriptblock] $Action) {
-        $matchesFound = @(Select-String -LiteralPath $script:Installer -SimpleMatch -Pattern $Statement |
-            Where-Object { $_.Line.Trim() -ceq $Statement })
-        $matchesFound.Count | Should -Be 1
+    function Get-InstallerFunction([string] $FunctionName) {
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:Installer, [ref] $null, [ref] $null)
+        $function = $ast.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $FunctionName
+        }, $true)
+        $function | Should -Not -BeNullOrEmpty
+        return $function
+    }
+    function Initialize-InstallInterleaving([string] $FunctionName, [scriptblock] $Action) {
+        $function = Get-InstallerFunction -FunctionName $FunctionName
+        $entryLine = $function.Body.EndBlock.Statements[0].Extent.StartLineNumber
         $setup = Join-Path (Split-Path -Parent $script:Destination) 'interleaving.ps1'
         @"
-`$null = Set-PSBreakpoint -Script `$Installer -Line $($matchesFound[0].LineNumber) -Action {
+`$null = Set-PSBreakpoint -Script `$Installer -Line $entryLine -Action {
 $Action
 }
-"@ | Set-Content -LiteralPath $setup
+"@ | Add-Content -LiteralPath $setup
     }
     function Invoke-CaseInstallerProcess([string] $WorkingDirectory, [string] $Scope, [string] $Destination) {
         $start = [Diagnostics.ProcessStartInfo]::new($script:PwshExecutable)
@@ -25,7 +33,7 @@ $Action
         foreach ($argument in @(
                 '-NoProfile', '-NonInteractive', '-File', $script:InstallHarness, $script:Installer,
                 $Destination, $WorkingDirectory, '--target', $Scope, '--profile', 'custom.ps1',
-                '--force', '--verbose'
+                '--force'
             )) {
             $start.ArgumentList.Add($argument)
         }
@@ -106,11 +114,11 @@ Describe 'Déploiement isolé du profil' {
         @{ InvalidFile = 'psmux-init.ps1'; DryRun = $false; Scope = 'All'; Existing = $false }
         @{ InvalidFile = 'psmux-init.ps1'; DryRun = $true; Scope = 'Current'; Existing = $true }
     ) {
-        foreach ($name in 'custom.ps1', 'psmux-init.ps1') {
-            Set-Content -LiteralPath (Join-Path $caseDirectory $name) -Value '# valide'
-        }
         $invalid = Join-Path $caseDirectory $InvalidFile
-        Set-Content -LiteralPath $invalid -Value '# début', 'function Broken {'
+        foreach ($name in 'custom.ps1', 'psmux-init.ps1') {
+            $content = if ($name -eq $InvalidFile) { '# début', 'function Broken {' } else { '# valide' }
+            Set-Content -LiteralPath (Join-Path $caseDirectory $name) -Value $content
+        }
         if ($Existing) {
             $null = New-Item -ItemType Directory -Path $script:Destination
             foreach ($name in 'Microsoft.PowerShell_profile.ps1', 'Psmux-Init.ps1') {
@@ -128,6 +136,24 @@ Describe 'Déploiement isolé du profil' {
             foreach ($file in $files) { Get-Content -LiteralPath $file.FullName | Should -BeExactly '# précédent' }
         }
         else { $script:Destination | Should -Not -Exist }
+    }
+
+    It 'libère le jeton Windows après le contrôle de rôle (échec <Fail>)' -Skip:(-not $IsWindows) -ForEach @(
+        @{ Fail = $false }
+        @{ Fail = $true }
+    ) {
+        $probe = @{}
+        function Test-WindowsAdministrator([System.Security.Principal.WindowsIdentity] $Identity) {
+            $probe.Token = $Identity.AccessToken
+            $probe.OpenDuringCheck = -not $probe.Token.IsClosed
+            if ($Fail) { throw 'Role check failed.' }
+            return $true
+        }
+        $body = (Get-InstallerFunction -FunctionName 'Get-PrivilegeContext').Body.GetScriptBlock()
+        if ($Fail) { { & $body } | Should -Throw '*Role check failed*' }
+        else { (& $body).IsPrivileged | Should -BeTrue }
+        $probe.OpenDuringCheck | Should -BeTrue
+        $probe.Token.IsClosed | Should -BeTrue
     }
 
     It 'valide les sources sans les exécuter' {
@@ -163,7 +189,8 @@ Describe 'Déploiement isolé du profil' {
             $null = New-Item -ItemType Directory -Path $script:Destination
             Set-Content -LiteralPath $current -Value '# initial profile'
         }
-        Initialize-InstallInterleaving '$context.PsmuxBackupPath = $installedCompanion.BackupPath' {
+        Initialize-InstallInterleaving 'Install-StagedProfileFile' {
+            if ($Change.Description -ne 'profile') { return }
             [Console]::Error.WriteLine('Paused after companion installation.')
             $null = [Console]::ReadLine()
         }
@@ -194,6 +221,40 @@ Describe 'Déploiement isolé du profil' {
                     Should -Be (Get-FileHash -LiteralPath (Join-Path $caseDirectory 'custom.ps1')).Hash
             }
             $waited | Should -BeTrue
+        }
+        finally {
+            foreach ($process in $first, $second) {
+                if ($null -eq $process) { continue }
+                if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }
+                $process.Dispose()
+            }
+        }
+    }
+
+    It 'signale la contention sans verbose et sort en erreur si le verrou reste occupé' {
+        $secondDirectory = Join-Path $caseDirectory 'second'
+        $null = New-Item -ItemType Directory -Path $secondDirectory
+        foreach ($directory in $caseDirectory, $secondDirectory) {
+            [IO.File]::WriteAllText((Join-Path $directory 'custom.ps1'), '# profil')
+        }
+        Initialize-InstallInterleaving 'Install-StagedProfileFile' {
+            [Console]::Error.WriteLine('Installer holds the lock.')
+            $null = [Console]::ReadLine()
+        }
+        $first = Invoke-CaseInstallerProcess -WorkingDirectory $caseDirectory -Scope Current -Destination $script:Destination
+        $second = $null
+        try {
+            (Wait-InstallerDiagnostic $first 'Installer holds the lock.') | Should -BeTrue
+            $second = Invoke-CaseInstallerProcess -WorkingDirectory $secondDirectory -Scope All -Destination $script:Destination
+            (Wait-InstallerDiagnostic $second 'Waiting for another installation') | Should -BeTrue
+            $diagnostics = $second.StandardError.ReadToEndAsync()
+            $second.WaitForExit(60000) | Should -BeTrue
+            $second.ExitCode | Should -Be 1
+            $diagnostics.Result | Should -Match 'Timed out waiting'
+            $script:Destination | Should -Not -Exist
+            $first.StandardInput.WriteLine()
+            $first.WaitForExit(60000) | Should -BeTrue
+            $first.ExitCode | Should -Be 0
         }
         finally {
             foreach ($process in $first, $second) {
@@ -404,9 +465,9 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         $target = Join-Path $script:Destination 'profile.ps1'
         [IO.File]::WriteAllText($target, '# ancien')
         Set-Content -LiteralPath (Join-Path $caseDirectory 'custom.ps1') -Value '# nouveau'
-        Initialize-InstallInterleaving '[System.IO.File]::Replace($stagingPath, $TargetPath, $previousPath)' {
-            [IO.File]::WriteAllText($TargetPath, '# édition concurrente')
-            [IO.File]::WriteAllBytes("${TargetPath}:Note", [byte[]](9, 0, 7))
+        Initialize-InstallInterleaving 'Publish-StagedProfileFile' {
+            [IO.File]::WriteAllText($Change.Path, '# édition concurrente')
+            [IO.File]::WriteAllBytes("$($Change.Path):Note", [byte[]](9, 0, 7))
         }
         $result = Invoke-CaseInstaller @('--profile', 'custom.ps1', '--target', 'All', '--force')
         $result.Code | Should -Be 0 -Because $result.Text
@@ -418,8 +479,8 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
 
     It 'préserve une cible apparue juste avant le renommage, même avec force' {
         Set-Content -LiteralPath (Join-Path $caseDirectory 'custom.ps1') -Value '# nouveau'
-        Initialize-InstallInterleaving '[System.IO.File]::Move($stagingPath, $TargetPath)' {
-            [IO.File]::WriteAllText($TargetPath, '# édition concurrente')
+        Initialize-InstallInterleaving 'Publish-StagedProfileFile' {
+            [IO.File]::WriteAllText($Change.Path, '# édition concurrente')
         }
         $result = Invoke-CaseInstaller @('--profile', 'custom.ps1', '--target', 'All', '--force')
         $result.Code | Should -Be 1 -Because $result.Text
@@ -433,7 +494,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         $target = Join-Path $script:Destination 'profile.ps1'
         [IO.File]::WriteAllText($target, '# original')
         [IO.File]::WriteAllText((Join-Path $caseDirectory 'custom.ps1'), '# nouveau')
-        Initialize-InstallInterleaving '[System.IO.File]::Replace($stagingPath, $TargetPath, $previousPath)' {
+        Initialize-InstallInterleaving 'Publish-StagedProfileFile' {
             [IO.File]::WriteAllText($BackupPath, '# fichier concurrent')
         }
         $result = Invoke-CaseInstaller @('--profile', 'custom.ps1', '--target', 'All', '--force')
@@ -453,7 +514,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         $companion = Join-Path $script:Destination 'Psmux-Init.ps1'
         [IO.File]::WriteAllText($profilePath, '# profil')
         [IO.File]::WriteAllText($companion, '# compagnon précédent')
-        Initialize-InstallInterleaving '[System.IO.File]::Replace($stagingPath, $TargetPath, $previousPath)' {
+        Initialize-InstallInterleaving 'Publish-StagedProfileFile' {
             [IO.File]::WriteAllText($BackupPath, '# fichier concurrent')
         }
         $guard = [IO.File]::Open($profilePath, 'Open', 'Read', 'Read')
@@ -469,11 +530,85 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         [IO.File]::ReadAllText($backups[0].FullName) | Should -BeExactly '# fichier concurrent'
     }
 
+    It 'restaure la paire si la première lecture du profil publié échoue temporairement' -Skip:(-not $IsWindows) {
+        $null = New-Item -ItemType Directory -Path $script:Destination
+        $profilePath = Join-Path $script:Destination 'profile.ps1'
+        $companion = Join-Path $script:Destination 'Psmux-Init.ps1'
+        [IO.File]::WriteAllText($profilePath, '# ancien profil')
+        [IO.File]::WriteAllBytes("${profilePath}:Note", [byte[]](9, 0, 7))
+        [IO.File]::SetAttributes($profilePath, [IO.FileAttributes]::Hidden)
+        [IO.File]::WriteAllText($companion, '# ancien compagnon')
+        Initialize-InstallInterleaving 'Assert-ProfileFileState' {
+            if ([IO.Path]::GetFileName($Path) -ceq 'profile.ps1') {
+                $script:verificationGuard = [IO.File]::Open($Path, 'Open', 'Read', 'None')
+            }
+        }
+        Initialize-InstallInterleaving 'Save-ProfileRecoveryFile' {
+            if ($script:verificationGuard) { $script:verificationGuard.Dispose() }
+        }
+        $result = Invoke-CaseInstaller @('--target', 'All', '--force', '--verbose')
+        $result.Code | Should -Be 1
+        $result.Text | Should -Match 'Rolling back profile file'
+        $result.Text | Should -Match 'Rolling back companion file'
+        $result.Text | Should -Not -Match 'Manual recovery' -Because $result.Text
+        [IO.File]::ReadAllText($profilePath) | Should -BeExactly '# ancien profil'
+        [IO.File]::ReadAllBytes("${profilePath}:Note") | Should -Be ([byte[]](9, 0, 7))
+        [bool]([IO.File]::GetAttributes($profilePath) -band [IO.FileAttributes]::Hidden) | Should -BeTrue
+        [IO.File]::ReadAllText($companion) | Should -BeExactly '# ancien compagnon'
+        @(Get-ChildItem -LiteralPath $script:Destination -Force).Count | Should -Be 2
+    }
+
+    It 'conserve la paire publiée et indique les deux sauvegardes réelles après édition de <Edit>' `
+        -Skip:(-not $IsWindows) -ForEach @(@{ Edit = 'profil' }, @{ Edit = 'flux' }, @{ Edit = 'compagnon' }) {
+        $null = New-Item -ItemType Directory -Path $script:Destination
+        $profilePath = Join-Path $script:Destination 'profile.ps1'
+        $companion = Join-Path $script:Destination 'Psmux-Init.ps1'
+        foreach ($pair in @(@($profilePath, 'ancien profil'), @($companion, 'ancien compagnon'),
+                @((Join-Path $caseDirectory 'custom.ps1'), 'nouveau profil'),
+                @((Join-Path $caseDirectory 'psmux-init.ps1'), 'nouveau compagnon'))) {
+            [IO.File]::WriteAllText($pair[0], "# $($pair[1])")
+        }
+        Initialize-InstallInterleaving 'Publish-StagedProfileFile' {
+            [IO.File]::WriteAllText($BackupPath, '# collision')
+        }
+        $action = switch ($Edit) {
+            'profil' { { if ($Path -like '*\profile.ps1') { [IO.File]::WriteAllText($Path, '# édition') } } }
+            'flux' { { if ($Path -like '*\profile.ps1') { [IO.File]::WriteAllBytes("${Path}:Note", [byte[]](1, 0, 8)) } } }
+            'compagnon' { {
+                if ($Path -like '*\profile.ps1') {
+                    [IO.File]::WriteAllText((Join-Path $Destination 'Psmux-Init.ps1'), '# édition compagnon')
+                    [IO.File]::WriteAllText((Join-Path $WorkingDirectory 'custom.ps1'), '# source modifiée')
+                }
+            } }
+        }
+        Initialize-InstallInterleaving 'Assert-ProfileFileState' $action
+        $result = Invoke-CaseInstaller @('--profile', 'custom.ps1', '--target', 'All', '--force')
+        $result.Code | Should -Be 1
+        $manual = ($result.Text -split [Environment]::NewLine | Where-Object { $_ -match 'Manual recovery' }) -join ' '
+        foreach ($file in $profilePath, $companion) {
+            $manual | Should -Match ([regex]::Escape($file))
+            $backups = @(Get-ChildItem -LiteralPath $script:Destination -Filter "$([IO.Path]::GetFileName($file)).bak-*")
+            $backups.Count | Should -Be 2
+            $original = @($backups | Where-Object { [IO.File]::ReadAllText($_.FullName) -like '# ancien *' })
+            $original.Count | Should -Be 1
+            $manual | Should -Match ([regex]::Escape($original[0].FullName))
+            $collision = @($backups | Where-Object { [IO.File]::ReadAllText($_.FullName) -ceq '# collision' })
+            $collision.Count | Should -Be 1
+            $manual | Should -Not -Match ([regex]::Escape($collision[0].FullName))
+        }
+        $expectedProfile = if ($Edit -eq 'profil') { '# édition' } else { '# nouveau profil' }
+        $expectedCompanion = if ($Edit -eq 'compagnon') { '# édition compagnon' } else { '# nouveau compagnon' }
+        [IO.File]::ReadAllText($profilePath) | Should -BeExactly $expectedProfile
+        [IO.File]::ReadAllText($companion) | Should -BeExactly $expectedCompanion
+        if ($Edit -eq 'flux') { [IO.File]::ReadAllBytes("${profilePath}:Note") | Should -Be ([byte[]](1, 0, 8)) }
+        @(Get-ChildItem -LiteralPath $script:Destination -Force).Count | Should -Be 6
+    }
+
     It 'nettoie le staging si la copie de la source échoue' {
         $null = New-Item -ItemType Directory -Path $script:Destination
         $source = Join-Path $caseDirectory 'custom.ps1'
         [IO.File]::WriteAllText($source, '# source')
-        Initialize-InstallInterleaving '[System.IO.File]::Copy($SourcePath, $stagingPath, $true)' {
+        Initialize-InstallInterleaving 'Copy-ProfileToStage' {
             [IO.File]::WriteAllText($stagingPath, '# contenu partiel')
             [IO.File]::Move($SourcePath, "$SourcePath.moved")
         }
@@ -490,9 +625,9 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         $companion = Join-Path $script:Destination 'Psmux-Init.ps1'
         [IO.File]::WriteAllText($target, '# profil')
         [IO.File]::WriteAllText($companion, '# compagnon précédent')
-        $action = if ($Edit -eq 'content') { { [IO.File]::WriteAllText($Path, '# édition concurrente') } }
-        else { { [IO.File]::WriteAllBytes("${Path}:Note", [byte[]](5, 0, 4)) } }
-        Initialize-InstallInterleaving '[System.IO.File]::Move($Path, $recoveryPath)' $action
+        $action = if ($Edit -eq 'content') { { [IO.File]::WriteAllText($Change.Path, '# édition concurrente') } }
+        else { { [IO.File]::WriteAllBytes("$($Change.Path):Note", [byte[]](5, 0, 4)) } }
+        Initialize-InstallInterleaving 'Save-ProfileRecoveryFile' $action
         $lock = [IO.File]::Open($target, 'Open', 'Read', 'Read')
         try { $result = Invoke-CaseInstaller @('--target', 'All', '--force') }
         finally { $lock.Dispose() }
@@ -514,8 +649,8 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         $companion = Join-Path $script:Destination 'Psmux-Init.ps1'
         [IO.File]::WriteAllText($target, '# profil')
         [IO.File]::WriteAllText($companion, '# compagnon précédent')
-        Initialize-InstallInterleaving '[System.IO.File]::Move($BackupPath, $Path)' {
-            [IO.File]::WriteAllText($Path, '# édition concurrente')
+        Initialize-InstallInterleaving 'Restore-ProfileBackup' {
+            [IO.File]::WriteAllText($Change.Path, '# édition concurrente')
         }
         $lock = [IO.File]::Open($target, 'Open', 'Read', 'Read')
         try { $result = Invoke-CaseInstaller @('--target', 'All', '--force') }
@@ -530,6 +665,33 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         foreach ($path in $companion, $backup.FullName, $captured.FullName) {
             $result.Text | Should -Match ([regex]::Escape($path))
         }
+    }
+
+    It 'garde la capture si le nom du compagnon initialement absent est réoccupé pendant la restauration' `
+        -Skip:(-not $IsWindows) {
+        $null = New-Item -ItemType Directory -Path $script:Destination
+        $profilePath = Join-Path $script:Destination 'profile.ps1'
+        $companion = Join-Path $script:Destination 'Psmux-Init.ps1'
+        [IO.File]::WriteAllText($profilePath, '# ancien profil')
+        Initialize-InstallInterleaving 'Restore-ProfileBackup' {
+            [IO.File]::WriteAllText($Change.Path, '# édition concurrente')
+        }
+        $guard = [IO.File]::Open($profilePath, 'Open', 'Read', 'Read')
+        try { $result = Invoke-CaseInstaller @('--target', 'All', '--force') }
+        finally { $guard.Dispose() }
+        $result.Code | Should -Be 1
+        $manual = ($result.Text -split [Environment]::NewLine | Where-Object { $_ -match 'Manual recovery' }) -join ' '
+        $manual | Should -Match 'initially absent target was recreated'
+        $manual | Should -Match 'Original backup: none created'
+        $capture = @(Get-ChildItem -LiteralPath $script:Destination -Filter 'Psmux-Init.ps1.recovery-*')
+        $capture.Count | Should -Be 1
+        foreach ($path in $profilePath, $companion, $capture[0].FullName) {
+            $manual | Should -Match ([regex]::Escape($path))
+        }
+        (Get-FileHash -LiteralPath $capture[0].FullName).Hash |
+            Should -Be (Get-FileHash -LiteralPath (Join-Path $script:RepoRoot 'tools/Initialize-PsmuxWorkspace.ps1')).Hash
+        [IO.File]::ReadAllText($companion) | Should -BeExactly '# édition concurrente'
+        [IO.File]::ReadAllText($profilePath) | Should -BeExactly '# ancien profil'
     }
 
     It 'traite le compagnon indépendamment du profil déjà en place (existant <Existing>)' -ForEach @(

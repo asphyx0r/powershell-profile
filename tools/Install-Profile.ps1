@@ -399,7 +399,7 @@ public static string GetFinalPath(string path)
     return $finalPath.ToUpperInvariant()
 }
 
-function Enter-ProfileInstallLock([string] $Directory, [bool] $VerboseLogging) {
+function Enter-ProfileInstallLock([string] $Directory) {
     $key = Get-ProfileDirectoryIdentity -Directory $Directory
     $hash = [System.Security.Cryptography.SHA256]::Create()
     try { $digest = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($key))) }
@@ -410,8 +410,13 @@ function Enter-ProfileInstallLock([string] $Directory, [bool] $VerboseLogging) {
     $mutex = [Threading.Mutex]::new($true, $name, [ref] $created)
     if (-not $created) {
         try {
-            Write-DebugLog "Waiting for another installation in: $Directory" $VerboseLogging
-            $null = $mutex.WaitOne()
+            if (-not $mutex.WaitOne(0)) {
+                $timeout = [TimeSpan]::FromSeconds(30)
+                Write-CliWarning "Waiting for another installation in: $Directory (up to 30 seconds)."
+                if (-not $mutex.WaitOne($timeout)) {
+                    throw "Timed out waiting for the installation lock in: $Directory"
+                }
+            }
         }
         catch [Threading.AbandonedMutexException] {
             # WaitOne grants ownership when the previous installer terminated unexpectedly.
@@ -451,17 +456,23 @@ function Get-VerifiedFileHash([string] $ExpectedPath, [string] $ActualPath) {
     return $actualHash.Hash
 }
 
+function Test-WindowsAdministrator([System.Security.Principal.WindowsIdentity] $Identity) {
+    $principal = [System.Security.Principal.WindowsPrincipal]::new($Identity)
+    return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
 function Get-PrivilegeContext {
     if ($IsWindows) {
+        $identity = $null
         try {
             $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
-            $principal = [System.Security.Principal.WindowsPrincipal]::new($identity)
-            $isPrivileged = $principal.IsInRole(
-                [System.Security.Principal.WindowsBuiltInRole]::Administrator
-            )
+            $isPrivileged = Test-WindowsAdministrator -Identity $identity
         }
         catch {
             throw "Unable to determine Windows elevation status. $($_.Exception.Message)"
+        }
+        finally {
+            if ($null -ne $identity) { $identity.Dispose() }
         }
         return [pscustomobject]@{
             IsPrivileged = $isPrivileged
@@ -508,6 +519,111 @@ function Confirm-FileReplacement([string] $Path, [string] $Description, [bool] $
         return (Confirm-CliAction "Continue and overwrite the existing $Description (read-only): ${Path}?")
     }
     return (Confirm-CliAction "Continue and overwrite the existing ${Description}: ${Path}?")
+}
+
+function Get-ProfileInstallationPlan([pscustomobject] $Options, [string] $TargetPath, [string] $TargetDirectory) {
+    $repositoryProfilePath = Join-Path (Split-Path -Parent $PSScriptRoot) 'Microsoft.PowerShell_profile.ps1'
+    $sourcePath = Resolve-ProfileSource ($Options.Profile ?? $repositoryProfilePath)
+    if (Test-Path -LiteralPath $targetPath -PathType Container) {
+        throw "Target profile path is occupied by a directory: $targetPath"
+    }
+
+    $targetDirectoryExists = Test-Path -LiteralPath $targetDirectory -PathType Container
+    if (-not $targetDirectoryExists) {
+        $null = Get-NearestExistingDirectory $targetDirectory
+    }
+    $targetExists = Test-Path -LiteralPath $targetPath -PathType Leaf
+    $profileInPlace = Test-PathsEqual $sourcePath $targetPath
+    $backupPath = if ($targetExists -and -not $profileInPlace) {
+        Assert-ReadableFile $targetPath
+        Get-UniqueBackupPath $targetPath
+    }
+    else {
+        $null
+    }
+
+    $sourceDirectory = [System.IO.Path]::GetDirectoryName($sourcePath)
+    if ([string]::IsNullOrWhiteSpace($sourceDirectory)) {
+        throw "Unable to resolve the source profile directory from: $sourcePath"
+    }
+
+    $usesRepositoryProfile = Test-PathsEqual $sourcePath $repositoryProfilePath
+    $psmuxSourcePath = if ($usesRepositoryProfile) {
+        Join-Path $PSScriptRoot 'Initialize-PsmuxWorkspace.ps1'
+    }
+    else {
+        Join-Path $sourceDirectory 'psmux-init.ps1'
+    }
+    $psmuxTargetName = if ($IsWindows -or $usesRepositoryProfile) { 'Psmux-Init.ps1' } else { 'psmux-init.ps1' }
+    $psmuxTargetPath = Join-Path $targetDirectory $psmuxTargetName
+    $psmuxSourceExists = Test-Path -LiteralPath $psmuxSourcePath -PathType Leaf
+    $psmuxTargetExists = Test-Path -LiteralPath $psmuxTargetPath -PathType Leaf
+    if ($psmuxSourceExists) {
+        Assert-ReadableFile $psmuxSourcePath
+        if (Test-Path -LiteralPath $psmuxTargetPath -PathType Container) {
+            throw "Target companion path is occupied by a directory: $psmuxTargetPath"
+        }
+    }
+    elseif ($usesRepositoryProfile) {
+        throw "Required companion file does not exist: $psmuxSourcePath"
+    }
+
+    $profileHash = Get-ValidatedScriptHash -Path $sourcePath
+    $profileMark = Get-InternetMarkHash -Path $sourcePath
+    $psmuxHash = if ($psmuxSourceExists) { Get-ValidatedScriptHash -Path $psmuxSourcePath }
+    $psmuxMark = if ($psmuxSourceExists) { Get-InternetMarkHash -Path $psmuxSourcePath }
+    $psmuxPathsEqual = $psmuxSourceExists -and (Test-PathsEqual $psmuxSourcePath $psmuxTargetPath)
+    $sharedCompanionUnchanged = $false
+    if ($psmuxSourceExists -and $psmuxTargetExists -and -not $psmuxPathsEqual) {
+        $otherScope = if ($Options.Target -ceq 'Current') { 'All' } else { 'Current' }
+        $otherProfile = Resolve-ProfileTarget $otherScope
+        $otherDirectory = [IO.Path]::GetDirectoryName($otherProfile)
+        if ((Test-Path -LiteralPath $otherProfile -PathType Leaf) -and
+            ((Test-PathsEqual $targetDirectory $otherDirectory) -or
+                (Get-ProfileDirectoryIdentity $targetDirectory) -ceq (Get-ProfileDirectoryIdentity $otherDirectory))) {
+            $sharedCompanionUnchanged = $psmuxHash -ceq (Get-ProfileStreamHash -Path $psmuxTargetPath) -and
+                $psmuxMark -ceq (Get-InternetMarkHash -Path $psmuxTargetPath)
+            if (-not $sharedCompanionUnchanged) {
+                Write-CliWarning "Replacing $psmuxTargetName affects both Current and All profiles."
+            }
+        }
+    }
+    $installCompanion = $psmuxSourceExists -and -not $psmuxPathsEqual -and -not $sharedCompanionUnchanged
+    $psmuxBackupPath = if ($installCompanion -and $psmuxTargetExists) {
+        Get-UniqueBackupPath $psmuxTargetPath
+    }
+    else {
+        $null
+    }
+
+    $context = [pscustomobject]@{
+        ProfileHash = $profileHash
+        ProfileMark = $profileMark
+        PsmuxHash = $psmuxHash
+        PsmuxMark = $psmuxMark
+        InstallCompanion = $installCompanion
+        SourcePath = $sourcePath
+        TargetScope = $Options.Target
+        TargetPath = $targetPath
+        TargetDirectory = $targetDirectory
+        TargetDirectoryExists = $targetDirectoryExists
+        TargetExists = $targetExists
+        ProfileInPlace = $profileInPlace
+        BackupPath = $backupPath
+        PsmuxSourcePath = $psmuxSourcePath
+        PsmuxSourceExists = $psmuxSourceExists
+        PsmuxTargetPath = $psmuxTargetPath
+        PsmuxTargetExists = $psmuxTargetExists
+        PsmuxPathsEqual = $psmuxPathsEqual
+        SharedCompanionUnchanged = $sharedCompanionUnchanged
+        PsmuxBackupPath = $psmuxBackupPath
+    }
+
+    if (-not $psmuxSourceExists) {
+        Write-CliWarning "psmux-init.ps1 was not found and will not be installed: $psmuxSourcePath"
+    }
+
+    return $context
 }
 
 function Write-InstallationPlan([pscustomobject] $Context, [bool] $DryRun) {
@@ -581,7 +697,7 @@ function Get-InternetMarkHash([string] $Path) {
     }
 }
 
-function Get-InstalledFileState([string] $Path) {
+function Get-ProfileAlternateStreamHash([string] $Path) {
     $streams = [ordered]@{}
     if ($IsWindows) {
         # PowerShell enumerates streams with FindFirstStreamW, which needs the extended form for long paths.
@@ -593,157 +709,229 @@ function Get-InstalledFileState([string] $Path) {
             }
         }
     }
+    return $streams
+}
+
+function Get-InstalledFileState([string] $Path) {
     [pscustomobject]@{
         Hash = Get-ProfileStreamHash -Path $Path
-        Streams = $streams
+        Streams = Get-ProfileAlternateStreamHash -Path $Path
         Attributes = [System.IO.File]::GetAttributes($Path)
         LastWriteTicks = [System.IO.File]::GetLastWriteTimeUtc($Path).Ticks
     }
 }
 
-function Undo-ProfileFileInstall(
-    [string] $Path,
-    [string] $BackupPath,
-    [pscustomobject] $InstalledState,
-    [System.Management.Automation.ErrorRecord] $InstallError
+class ProfileInstallChange {
+    [string] $Path
+    [string] $Description
+    [pscustomobject] $State
+    [bool] $Published
+    [string] $BackupPath
+    [string] $RecoveryPath
+    [IO.FileStream] $Guard
+    [bool] $Restored
+
+    ProfileInstallChange([string] $path, [string] $description) {
+        $this.Path = $path
+        $this.Description = $description
+    }
+}
+
+function Assert-ProfileFileState([string] $Path, [pscustomobject] $Expected) {
+    $actual = Get-InstalledFileState -Path $Path
+    if ($null -eq $Expected -or $actual.Hash -cne $Expected.Hash -or
+        $actual.Attributes -ne $Expected.Attributes -or $actual.LastWriteTicks -ne $Expected.LastWriteTicks -or
+        $actual.Streams.Count -ne $Expected.Streams.Count) {
+        throw "The target differs from the verified staging file: $Path"
+    }
+    foreach ($stream in $Expected.Streams.Keys) {
+        if ($actual.Streams[$stream] -cne $Expected.Streams[$stream]) {
+            throw "The installed stream differs from the verified staging file: ${Path}:$stream"
+        }
+    }
+}
+
+function Save-ProfileRecoveryFile([ProfileInstallChange] $Change) {
+    $recoveryPath = "$($Change.Path).recovery-$([guid]::NewGuid().ToString('N'))"
+    [IO.File]::Move($Change.Path, $recoveryPath)
+    $Change.RecoveryPath = $recoveryPath
+    $Change.Guard = [IO.File]::Open($recoveryPath, 'Open', 'Read', 'Read, Delete')
+    Assert-ProfileFileState -Path $recoveryPath -Expected $Change.State
+}
+
+function Restore-ProfileBackup([ProfileInstallChange] $Change) {
+    if ($Change.BackupPath) {
+        [IO.File]::Move($Change.BackupPath, $Change.Path)
+    }
+    elseif (Test-Path -LiteralPath $Change.Path -ErrorAction Stop) {
+        throw "The initially absent target was recreated during rollback: '$($Change.Path)'."
+    }
+    $Change.Restored = $true
+}
+
+function Undo-ProfileInstallation(
+    [ProfileInstallChange[]] $Changes,
+    [System.Management.Automation.ErrorRecord] $InstallError,
+    [bool] $VerboseLogging
 ) {
-    $recoveryPath = "$Path.recovery-$([guid]::NewGuid().ToString('N'))"
-    $guard = $null
+    $affected = @($Changes | Where-Object { $_.Published -or $_.BackupPath })
     try {
-        # Capture the actual file before checking it. Every move back to the public name refuses overwrite.
-        [System.IO.File]::Move($Path, $recoveryPath)
-        $guard = [System.IO.File]::Open($recoveryPath, 'Open', 'Read', 'Read, Delete')
-        $captured = Get-InstalledFileState -Path $recoveryPath
-        if ((ConvertTo-Json $captured -Compress) -cne (ConvertTo-Json $InstalledState -Compress)) {
-            throw 'The target changed after installation.'
+        # Capture and verify both targets before restoring either original. All moves refuse overwrite.
+        foreach ($change in $affected) {
+            if ($change.BackupPath -and -not [IO.File]::Exists($change.BackupPath)) {
+                throw "Original backup is unavailable: '$($change.BackupPath)'."
+            }
+            if ($change.Published) {
+                Write-DebugLog "Rolling back $($change.Description) file: $($change.Path)" $VerboseLogging
+                Save-ProfileRecoveryFile -Change $change
+            }
+            elseif (Test-Path -LiteralPath $change.Path) {
+                throw "Cannot restore the displaced original over an occupied target: '$($change.Path)'."
+            }
         }
-        if ($BackupPath) {
-            [System.IO.File]::Move($BackupPath, $Path)
+        foreach ($change in $affected) { Restore-ProfileBackup -Change $change }
+        foreach ($change in $affected) {
+            if ($change.RecoveryPath) {
+                [IO.File]::Delete($change.RecoveryPath)
+                $change.RecoveryPath = $null
+            }
         }
-        [System.IO.File]::Delete($recoveryPath)
     }
     catch {
         $rollbackError = $_
-        $locations = "Target: '$Path'."
-        if ($BackupPath) { $locations += " Original backup: '$BackupPath'." }
-        if ([System.IO.File]::Exists($recoveryPath)) {
-            try { [System.IO.File]::Move($recoveryPath, $Path) }
-            catch {
-                $moveError = $_
-                $locations += " Captured file: '$recoveryPath'. $($moveError.Exception.Message)"
+        $locations = foreach ($change in $Changes) {
+            if ($change.RecoveryPath -and -not $change.Restored) {
+                try {
+                    [IO.File]::Move($change.RecoveryPath, $change.Path)
+                    $change.RecoveryPath = $null
+                }
+                catch {
+                    $moveError = $_
+                    $moveError.Exception.Message
+                }
             }
+            $status = if ($change.Restored) { 'original state restored' }
+                elseif ($change.Published) { 'published, inspect target' }
+                elseif ($change.BackupPath) { 'original displaced' }
+                else { 'not replaced' }
+            $backup = if (-not $change.BackupPath) { 'none created' }
+                elseif ($change.Restored) { "'$($change.BackupPath)' (moved back to target)" }
+                else { "'$($change.BackupPath)'" }
+            "$($change.Description) target: '$($change.Path)' ($status). Original backup: $backup."
+            if ($change.RecoveryPath) { "Captured file: '$($change.RecoveryPath)'." }
         }
-        throw ("{0} Rollback failed: {1} {2}" -f
-            $InstallError.Exception.Message, $rollbackError.Exception.Message, $locations)
+        throw ("{0} Rollback failed: {1} Manual recovery: {2}" -f
+            $InstallError.Exception.Message, $rollbackError.Exception.Message, ($locations -join ' '))
     }
     finally {
-        if ($null -ne $guard) { $guard.Dispose() }
+        foreach ($change in $affected) {
+            if ($null -ne $change.Guard) { $change.Guard.Dispose() }
+        }
+    }
+}
+
+function Copy-ProfileToStage(
+    [string] $SourcePath, [string] $StagingPath, [string] $ValidatedHash, [string] $SourceMark
+) {
+    [IO.File]::Copy($SourcePath, $StagingPath, $true)
+    if ($IsWindows) {
+        $stagedFile = [IO.FileInfo]::new($StagingPath)
+        if ($stagedFile.IsReadOnly) { $stagedFile.IsReadOnly = $false }
+    }
+    $state = Get-InstalledFileState -Path $StagingPath
+    if ($state.Hash -cne $ValidatedHash) { throw "Source changed after syntax validation: $SourcePath" }
+    if ($SourceMark -and $SourceMark -cne $state.Streams['Zone.Identifier']) {
+        throw "The staging file did not preserve the source Internet mark: $SourcePath"
+    }
+    return $state
+}
+
+function Publish-StagedProfileFile(
+    [ProfileInstallChange] $Change, [string] $StagingPath, [bool] $TargetExists, [bool] $AllowReadOnly,
+    [string] $BackupPath
+) {
+    $targetPath = $Change.Path
+    if (-not $TargetExists) {
+        [IO.File]::Move($StagingPath, $targetPath)
+        $Change.Published = $true
+        return
+    }
+    if ($IsWindows -and [IO.FileInfo]::new($targetPath).IsReadOnly) {
+        if (-not $AllowReadOnly) { throw "Target became read-only after confirmation: $targetPath" }
+        [IO.File]::Move($targetPath, $BackupPath)
+        $Change.BackupPath = $BackupPath
+        [IO.File]::Move($StagingPath, $targetPath)
+        $Change.Published = $true
+        return
+    }
+
+    Assert-WritableFile -Path $targetPath
+    $previousPath = Get-UniqueBackupPath -TargetPath $targetPath
+    try { [IO.File]::Replace($StagingPath, $targetPath, $previousPath) }
+    catch {
+        $replaceError = $_
+        if ([IO.File]::Exists($previousPath)) { $Change.BackupPath = $previousPath }
+        throw $replaceError
+    }
+    $Change.Published = $true
+    $Change.BackupPath = $previousPath
+    $publishedWriteTime = [IO.File]::GetLastWriteTimeUtc($targetPath).Ticks
+    try {
+        [IO.File]::Move($previousPath, $BackupPath)
+        $Change.BackupPath = $BackupPath
+    }
+    catch {
+        $publishError = $_
+        if (-not [IO.File]::Exists($previousPath)) { throw $publishError }
+        Write-CliWarning ("Could not move backup to '{0}': {1} Original backup: '{2}'." -f
+            $BackupPath, $publishError.Exception.Message, $previousPath)
+    }
+    if ($IsWindows) {
+        # ReplaceFile retains the displaced file's attributes and any streams absent from staging.
+        $Change.State.Attributes = [IO.File]::GetAttributes($Change.BackupPath)
+        $originalStreams = Get-ProfileAlternateStreamHash -Path $Change.BackupPath
+        foreach ($stream in $originalStreams.Keys) {
+            if (-not $Change.State.Streams.Contains($stream)) {
+                $Change.State.Streams[$stream] = $originalStreams[$stream]
+                # NTFS stamps the replacement when it merges an inherited stream.
+                $Change.State.LastWriteTicks = $publishedWriteTime
+            }
+        }
     }
 }
 
 function Install-StagedProfileFile(
+    [ProfileInstallChange] $Change,
     [string] $SourcePath,
     [string] $ValidatedHash,
     [string] $SourceMark,
-    [string] $TargetPath,
     [bool] $TargetExists,
     [bool] $AllowReadOnly,
     [string] $BackupPath,
-    [string] $Description,
     [bool] $VerboseLogging
 ) {
-    $targetDirectory = [System.IO.Path]::GetDirectoryName($TargetPath)
-    Assert-ReadableFile $SourcePath
-    Initialize-TargetDirectory $targetDirectory $VerboseLogging
+    $targetDirectory = [IO.Path]::GetDirectoryName($Change.Path)
+    Assert-ReadableFile -Path $SourcePath
+    Initialize-TargetDirectory -Path $targetDirectory -VerboseLogging $VerboseLogging
 
     $stagingPath = Join-Path $targetDirectory ".install-profile-stage-$([guid]::NewGuid().ToString('N')).tmp"
-    $previousPath = $null
-    $reservation = [System.IO.File]::Open($stagingPath, 'CreateNew', 'Write', 'None')
+    $reservation = [IO.File]::Open($stagingPath, 'CreateNew', 'Write', 'None')
     try {
         $reservation.Dispose()
-        Write-DebugLog "Copying source $Description to staging file: $stagingPath" $VerboseLogging
-        [System.IO.File]::Copy($SourcePath, $stagingPath, $true)
-        if ($IsWindows) {
-            $stagedFile = [System.IO.FileInfo]::new($stagingPath)
-            if ($stagedFile.IsReadOnly) { $stagedFile.IsReadOnly = $false }
-        }
-        if ((Get-ProfileStreamHash -Path $stagingPath) -cne $ValidatedHash) {
-            throw "Source changed after syntax validation: $SourcePath"
-        }
-        if ($SourceMark -and (Get-InternetMarkHash -Path $stagingPath) -cne $SourceMark) {
-            throw "The staging file did not preserve the source Internet mark: $SourcePath"
-        }
-
-        Write-DebugLog "Installing staged $Description at: $TargetPath" $VerboseLogging
-        if (-not $TargetExists) {
-            [System.IO.File]::Move($stagingPath, $TargetPath)
-        }
-        elseif ($IsWindows -and [System.IO.FileInfo]::new($TargetPath).IsReadOnly) {
-            if (-not $AllowReadOnly) { throw "Target became read-only after confirmation: $TargetPath" }
-            # ReplaceFile rejects read-only files. Rename intact, then create without overwriting a competing edit.
-            [System.IO.File]::Move($TargetPath, $BackupPath)
-            try { [System.IO.File]::Move($stagingPath, $TargetPath) }
-            catch {
-                $moveError = $_
-                try { [System.IO.File]::Move($BackupPath, $TargetPath) }
-                catch {
-                    $restoreError = $_
-                    throw "$($moveError.Exception.Message) Original backup: '$BackupPath'. $($restoreError.Exception.Message)"
-                }
-                throw $moveError
-            }
-        }
-        else {
-            Assert-WritableFile $TargetPath
-            # ReplaceFile saves the same object it displaces. Publish its backup without clobbering another backup.
-            $previousPath = Get-UniqueBackupPath -TargetPath $TargetPath
-            [System.IO.File]::Replace($stagingPath, $TargetPath, $previousPath)
-            try { [System.IO.File]::Move($previousPath, $BackupPath) }
-            catch {
-                $publishError = $_
-                if (-not [System.IO.File]::Exists($previousPath)) { throw $publishError }
-                Write-CliWarning ("Could not move backup to '{0}': {1} Original backup: '{2}'." -f
-                    $BackupPath, $publishError.Exception.Message, $previousPath)
-                $BackupPath = $previousPath
-            }
-        }
-    }
-    catch {
-        $installError = $_
-        if ([System.IO.File]::Exists($previousPath)) {
-            throw "$($installError.Exception.Message) Target: '$TargetPath'. Original backup: '$previousPath'."
-        }
-        throw $installError
+        Write-DebugLog "Copying source $($Change.Description) to staging file: $stagingPath" $VerboseLogging
+        $Change.State = Copy-ProfileToStage -SourcePath $SourcePath -StagingPath $stagingPath `
+            -ValidatedHash $ValidatedHash -SourceMark $SourceMark
+        Write-DebugLog "Installing staged $($Change.Description) at: $($Change.Path)" $VerboseLogging
+        Publish-StagedProfileFile -Change $Change -StagingPath $stagingPath -TargetExists $TargetExists `
+            -AllowReadOnly $AllowReadOnly -BackupPath $BackupPath
+        Assert-ProfileFileState -Path $Change.Path -Expected $Change.State
+        $null = Get-VerifiedFileHash -ExpectedPath $SourcePath -ActualPath $Change.Path
     }
     finally {
-        if ([System.IO.File]::Exists($stagingPath)) {
+        if ([IO.File]::Exists($stagingPath)) {
             Remove-Item -LiteralPath $stagingPath -Force -ErrorAction Stop
         }
     }
-
-    try {
-        $installedState = Get-InstalledFileState -Path $TargetPath
-        if ($installedState.Hash -cne $ValidatedHash -or
-            ($SourceMark -and $SourceMark -cne $installedState.Streams['Zone.Identifier'])) {
-            throw 'Installed file differs from the verified staging file.'
-        }
-    }
-    catch {
-        $verificationError = $_
-        $message = "$($verificationError.Exception.Message) Target: '$TargetPath'."
-        if ($BackupPath) { $message += " Original backup: '$BackupPath'." }
-        throw $message
-    }
-    try {
-        $null = Get-VerifiedFileHash $SourcePath $TargetPath
-    }
-    catch {
-        $installError = $_
-        Undo-ProfileFileInstall -Path $TargetPath -BackupPath $BackupPath -InstalledState $installedState `
-            -InstallError $installError
-        throw $installError
-    }
-    return [pscustomobject]@{ State = $installedState; BackupPath = $BackupPath }
 }
 
 if ($args.Count -eq 0) {
@@ -785,104 +973,9 @@ try {
         throw "Unable to resolve the target profile directory from: $targetPath"
     }
     if (-not $options.DryRun) {
-        $installLock = Enter-ProfileInstallLock -Directory $targetDirectory -VerboseLogging $options.Verbose
+        $installLock = Enter-ProfileInstallLock -Directory $targetDirectory
     }
-    $repositoryProfilePath = Join-Path (Split-Path -Parent $PSScriptRoot) 'Microsoft.PowerShell_profile.ps1'
-    $sourcePath = Resolve-ProfileSource ($options.Profile ?? $repositoryProfilePath)
-    if (Test-Path -LiteralPath $targetPath -PathType Container) {
-        throw "Target profile path is occupied by a directory: $targetPath"
-    }
-
-    $targetDirectoryExists = Test-Path -LiteralPath $targetDirectory -PathType Container
-    if (-not $targetDirectoryExists) {
-        $null = Get-NearestExistingDirectory $targetDirectory
-    }
-    $targetExists = Test-Path -LiteralPath $targetPath -PathType Leaf
-    $profileInPlace = Test-PathsEqual $sourcePath $targetPath
-    $backupPath = if ($targetExists -and -not $profileInPlace) {
-        Assert-ReadableFile $targetPath
-        Get-UniqueBackupPath $targetPath
-    }
-    else {
-        $null
-    }
-
-    $sourceDirectory = [System.IO.Path]::GetDirectoryName($sourcePath)
-    if ([string]::IsNullOrWhiteSpace($sourceDirectory)) {
-        throw "Unable to resolve the source profile directory from: $sourcePath"
-    }
-
-    $usesRepositoryProfile = Test-PathsEqual $sourcePath $repositoryProfilePath
-    $psmuxSourcePath = if ($usesRepositoryProfile) {
-        Join-Path $PSScriptRoot 'Initialize-PsmuxWorkspace.ps1'
-    }
-    else {
-        Join-Path $sourceDirectory 'psmux-init.ps1'
-    }
-    $psmuxTargetName = if ($IsWindows -or $usesRepositoryProfile) { 'Psmux-Init.ps1' } else { 'psmux-init.ps1' }
-    $psmuxTargetPath = Join-Path $targetDirectory $psmuxTargetName
-    $psmuxSourceExists = Test-Path -LiteralPath $psmuxSourcePath -PathType Leaf
-    $psmuxTargetExists = Test-Path -LiteralPath $psmuxTargetPath -PathType Leaf
-    if ($psmuxSourceExists) {
-        Assert-ReadableFile $psmuxSourcePath
-        if (Test-Path -LiteralPath $psmuxTargetPath -PathType Container) {
-            throw "Target companion path is occupied by a directory: $psmuxTargetPath"
-        }
-    }
-    elseif ($usesRepositoryProfile) {
-        throw "Required companion file does not exist: $psmuxSourcePath"
-    }
-
-    $profileHash = Get-ValidatedScriptHash -Path $sourcePath
-    $profileMark = Get-InternetMarkHash -Path $sourcePath
-    $psmuxHash = if ($psmuxSourceExists) { Get-ValidatedScriptHash -Path $psmuxSourcePath }
-    $psmuxMark = if ($psmuxSourceExists) { Get-InternetMarkHash -Path $psmuxSourcePath }
-    $psmuxPathsEqual = $psmuxSourceExists -and (Test-PathsEqual $psmuxSourcePath $psmuxTargetPath)
-    $sharedCompanionUnchanged = $false
-    if ($psmuxSourceExists -and $psmuxTargetExists -and -not $psmuxPathsEqual) {
-        $otherScope = if ($options.Target -ceq 'Current') { 'All' } else { 'Current' }
-        $otherProfile = Resolve-ProfileTarget $otherScope
-        $otherDirectory = [IO.Path]::GetDirectoryName($otherProfile)
-        if ((Test-Path -LiteralPath $otherProfile -PathType Leaf) -and
-            ((Test-PathsEqual $targetDirectory $otherDirectory) -or
-                (Get-ProfileDirectoryIdentity $targetDirectory) -ceq (Get-ProfileDirectoryIdentity $otherDirectory))) {
-            $sharedCompanionUnchanged = $psmuxHash -ceq (Get-ProfileStreamHash -Path $psmuxTargetPath) -and
-                $psmuxMark -ceq (Get-InternetMarkHash -Path $psmuxTargetPath)
-            if (-not $sharedCompanionUnchanged) {
-                Write-CliWarning "Replacing $psmuxTargetName affects both Current and All profiles."
-            }
-        }
-    }
-    $installCompanion = $psmuxSourceExists -and -not $psmuxPathsEqual -and -not $sharedCompanionUnchanged
-    $psmuxBackupPath = if ($installCompanion -and $psmuxTargetExists) {
-        Get-UniqueBackupPath $psmuxTargetPath
-    }
-    else {
-        $null
-    }
-
-    $context = [pscustomobject]@{
-        SourcePath = $sourcePath
-        TargetScope = $options.Target
-        TargetPath = $targetPath
-        TargetDirectory = $targetDirectory
-        TargetDirectoryExists = $targetDirectoryExists
-        TargetExists = $targetExists
-        ProfileInPlace = $profileInPlace
-        BackupPath = $backupPath
-        PsmuxSourcePath = $psmuxSourcePath
-        PsmuxSourceExists = $psmuxSourceExists
-        PsmuxTargetPath = $psmuxTargetPath
-        PsmuxTargetExists = $psmuxTargetExists
-        PsmuxPathsEqual = $psmuxPathsEqual
-        SharedCompanionUnchanged = $sharedCompanionUnchanged
-        PsmuxBackupPath = $psmuxBackupPath
-    }
-
-    if (-not $psmuxSourceExists) {
-        Write-CliWarning "psmux-init.ps1 was not found and will not be installed: $psmuxSourcePath"
-    }
-
+    $context = Get-ProfileInstallationPlan -Options $options -TargetPath $targetPath -TargetDirectory $targetDirectory
     $privilegeContext = Get-PrivilegeContext
     if ($privilegeContext.IsPrivileged) {
         Write-CliWarning $privilegeContext.Warning
@@ -907,11 +1000,11 @@ try {
 
     $currentTargetExists = Test-Path -LiteralPath $targetPath -PathType Leaf
     $profileReadOnly = $false
-    if ($profileInPlace -and -not $currentTargetExists) {
+    if ($context.ProfileInPlace -and -not $currentTargetExists) {
         throw "The source profile disappeared before installation: $targetPath"
     }
-    if ($currentTargetExists -and -not $profileInPlace) {
-        if (-not $targetExists) {
+    if ($currentTargetExists -and -not $context.ProfileInPlace) {
+        if (-not $context.TargetExists) {
             throw "The target profile appeared after validation: $targetPath"
         }
         $profileReadOnly = $IsWindows -and [System.IO.FileInfo]::new($targetPath).IsReadOnly
@@ -921,82 +1014,86 @@ try {
             exit $ExitUserRefusal
         }
     }
-    elseif (-not $currentTargetExists -and $targetExists) {
+    elseif (-not $currentTargetExists -and $context.TargetExists) {
         Write-CliWarning 'The target profile disappeared after validation; no backup will be created.'
         $context.BackupPath = $null
     }
 
-    $installedCompanion = $null
-    if ($installCompanion) {
-        if (Test-Path -LiteralPath $psmuxTargetPath -PathType Container) {
-            throw "Target companion path is occupied by a directory: $psmuxTargetPath"
+    if ($context.InstallCompanion) {
+        if (Test-Path -LiteralPath $context.PsmuxTargetPath -PathType Container) {
+            throw "Target companion path is occupied by a directory: $($context.PsmuxTargetPath)"
         }
-        $currentPsmuxTargetExists = Test-Path -LiteralPath $psmuxTargetPath -PathType Leaf
-        if ($currentPsmuxTargetExists -and -not $psmuxTargetExists) {
-            throw "The target companion appeared after validation: $psmuxTargetPath"
+        $currentPsmuxTargetExists = Test-Path -LiteralPath $context.PsmuxTargetPath -PathType Leaf
+        if ($currentPsmuxTargetExists -and -not $context.PsmuxTargetExists) {
+            throw "The target companion appeared after validation: $($context.PsmuxTargetPath)"
         }
         $psmuxReadOnly = $currentPsmuxTargetExists -and $IsWindows -and
-            [System.IO.FileInfo]::new($psmuxTargetPath).IsReadOnly
+            [System.IO.FileInfo]::new($context.PsmuxTargetPath).IsReadOnly
         if ($currentPsmuxTargetExists -and -not $options.Force -and
-            -not (Confirm-FileReplacement -Path $psmuxTargetPath -Description 'companion' -ReadOnly $psmuxReadOnly)) {
+            -not (Confirm-FileReplacement -Path $context.PsmuxTargetPath -Description 'companion' -ReadOnly $psmuxReadOnly)) {
             [Console]::Error.WriteLine('Operation cancelled: companion overwrite was not confirmed.')
             exit $ExitUserRefusal
         }
         if (-not $currentPsmuxTargetExists) { $context.PsmuxBackupPath = $null }
-        try {
-            $installedCompanion = Install-StagedProfileFile -SourcePath $psmuxSourcePath -ValidatedHash $psmuxHash `
-                -SourceMark $psmuxMark `
-                -AllowReadOnly ($options.Force -or $psmuxReadOnly) `
-                -TargetPath $psmuxTargetPath -TargetExists $currentPsmuxTargetExists -BackupPath $context.PsmuxBackupPath `
-                -Description 'companion' -VerboseLogging $options.Verbose
-            $context.PsmuxBackupPath = $installedCompanion.BackupPath
-        }
-        catch {
-            $companionError = $_
-            throw "Could not install companion file '$psmuxTargetPath': $($companionError.Exception.Message)"
-        }
     }
 
+    $profileChange = [ProfileInstallChange]::new($targetPath, 'profile')
+    $companionChange = [ProfileInstallChange]::new($context.PsmuxTargetPath, 'companion')
     try {
-        if (-not $profileInPlace) {
-            $installedProfile = Install-StagedProfileFile -SourcePath $sourcePath -ValidatedHash $profileHash `
-                -SourceMark $profileMark `
-                -AllowReadOnly ($options.Force -or $profileReadOnly) -TargetPath $targetPath `
-                -TargetExists $currentTargetExists -BackupPath $context.BackupPath -Description 'profile' `
-                -VerboseLogging $options.Verbose
-            $context.BackupPath = $installedProfile.BackupPath
+        if ($context.InstallCompanion) {
+            $parameters = @{
+                Change = $companionChange
+                SourcePath = $context.PsmuxSourcePath
+                ValidatedHash = $context.PsmuxHash
+                SourceMark = $context.PsmuxMark
+                AllowReadOnly = $options.Force -or $psmuxReadOnly
+                TargetExists = $currentPsmuxTargetExists
+                BackupPath = $context.PsmuxBackupPath
+                VerboseLogging = $options.Verbose
+            }
+            Install-StagedProfileFile @parameters
+        }
+        if (-not $context.ProfileInPlace) {
+            $parameters = @{
+                Change = $profileChange
+                SourcePath = $context.SourcePath
+                ValidatedHash = $context.ProfileHash
+                SourceMark = $context.ProfileMark
+                AllowReadOnly = $options.Force -or $profileReadOnly
+                TargetExists = $currentTargetExists
+                BackupPath = $context.BackupPath
+                VerboseLogging = $options.Verbose
+            }
+            Install-StagedProfileFile @parameters
         }
     }
     catch {
-        $profileError = $_
-        if ($installedCompanion) {
-            Write-DebugLog "Rolling back companion file: $psmuxTargetPath" $options.Verbose
-            Undo-ProfileFileInstall -Path $psmuxTargetPath -BackupPath $context.PsmuxBackupPath `
-                -InstalledState $installedCompanion.State -InstallError $profileError
-        }
-        throw $profileError
+        $installError = $_
+        Undo-ProfileInstallation -Changes @($profileChange, $companionChange) -InstallError $installError `
+            -VerboseLogging $options.Verbose
+        throw $installError
     }
 
-    if ($profileInPlace) {
+    if ($context.ProfileInPlace) {
         [Console]::Out.WriteLine('The source profile is already located at the selected target path.')
-        if (-not $installedCompanion) { [Console]::Out.WriteLine('No changes are required.') }
+        if (-not $companionChange.Published) { [Console]::Out.WriteLine('No changes are required.') }
     }
     else {
         [Console]::Out.WriteLine('Profile installed successfully.')
     }
-    [Console]::Out.WriteLine("Source: $sourcePath")
+    [Console]::Out.WriteLine("Source: $($context.SourcePath)")
     [Console]::Out.WriteLine("Target: $targetPath")
-    if ($context.BackupPath) {
-        [Console]::Out.WriteLine("Backup: $($context.BackupPath)")
+    if ($profileChange.BackupPath) {
+        [Console]::Out.WriteLine("Backup: $($profileChange.BackupPath)")
     }
 
-    if ($installedCompanion) {
+    if ($companionChange.Published) {
         [Console]::Out.WriteLine("Companion: $($context.PsmuxTargetPath)")
-        if ($context.PsmuxBackupPath) {
-            [Console]::Out.WriteLine("Companion backup: $($context.PsmuxBackupPath)")
+        if ($companionChange.BackupPath) {
+            [Console]::Out.WriteLine("Companion backup: $($companionChange.BackupPath)")
         }
     }
-    elseif ($psmuxPathsEqual) {
+    elseif ($context.PsmuxPathsEqual) {
         [Console]::Out.WriteLine("Companion: $($context.PsmuxTargetPath) (already in place)")
     }
 
