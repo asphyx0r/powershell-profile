@@ -169,7 +169,7 @@ if ($null -eq $result) { throw 'Pester n''a retourné aucun résultat exploitabl
 $success = (
     $null -ne $result -and $result.Result -eq 'Passed' -and $result.TotalCount -gt 0 -and
     $result.FailedCount -eq 0 -and $result.SkippedCount -eq 0 -and $result.NotRunCount -eq 0 -and
-    $analysis.Blocking -eq 0
+    $result.InconclusiveCount -eq 0 -and $analysis.Blocking -eq 0
 )
 $summary = [pscustomobject]@{
     GeneratedAt = (Get-Date).ToString('o')
@@ -190,6 +190,7 @@ $summary = [pscustomobject]@{
     TestsPassed = $result.PassedCount
     TestsFailed = $result.FailedCount
     TestsSkipped = $result.SkippedCount
+    TestsInconclusive = $result.InconclusiveCount
     TestsNotRun = $result.NotRunCount
     Success = $success
     RealWindowsMaintenanceTested = $false
