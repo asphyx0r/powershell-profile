@@ -341,6 +341,43 @@ Describe 'Points d''entrée de maintenance' {
     }
 }
 
+Describe 'Sélection du module WinGet installé' {
+    BeforeEach {
+        $script:Candidate = [pscustomobject]@{
+            Guid = 'e11157e2-cd24-4250-83b8-c6654ea4926a'
+            RepositorySourceLocation = 'https://www.powershellgallery.com/api/v2'
+            Path = 'module-fixture'
+            Version = [version] '1.29.280'
+        }
+        $script:Exports = @{}
+        foreach ($name in 'Get-WinGetPackage', 'Find-WinGetPackage', 'Repair-WinGetPackageManager') {
+            $script:Exports[$name] = [pscustomobject]@{
+                CommandType = 'Cmdlet'
+                Source = 'Microsoft.WinGet.Client'
+                Parameters = @{ Id = 1; Source = 1; MatchOption = 1; Force = 1; Latest = 1; ErrorAction = 1 }
+            }
+        }
+        Mock Get-Module { $script:Candidate } -ParameterFilter { $Name -eq 'Microsoft.WinGet.Client' }
+        Mock Import-Module { [pscustomobject]@{ ExportedCommands = $script:Exports } } -ParameterFilter { $Name -eq 'module-fixture' }
+    }
+
+    It 'réutilise une version compatible déjà installée' {
+        (Get-ProfileWinGetClientModule).ExportedCommands.Count | Should -Be 3
+    }
+
+    It 'écarte une provenance différente avant import' {
+        $script:Candidate.RepositorySourceLocation = 'https://example.invalid'
+        Get-ProfileWinGetClientModule | Should -BeNullOrEmpty
+        Should -Invoke Import-Module -Times 0 -Exactly -ParameterFilter { $Name -eq 'module-fixture' }
+    }
+
+    It 'écarte un export homonyme ou un paramètre absent (<_>)' -ForEach @('Provenance', 'Paramètre') {
+        if ($_ -eq 'Provenance') { $script:Exports['Find-WinGetPackage'].Source = 'AutreModule' }
+        else { $script:Exports['Get-WinGetPackage'].Parameters.Remove('MatchOption') }
+        Get-ProfileWinGetClientModule | Should -BeNullOrEmpty
+    }
+}
+
 Describe 'Vérification de la version WinGet après réparation' -Skip:(-not $IsWindows) {
     BeforeEach {
         $script:VersionProbe = Join-Path $TestDrive 'version probe.cmd'
@@ -350,9 +387,23 @@ Describe 'Vérification de la version WinGet après réparation' -Skip:(-not $Is
             if (-not ($Force -and $Latest)) { throw 'Paramètres de réparation inattendus.' }
         }
         $script:RepairProbe = Get-Command -Name Test-FixtureRepair
-        Mock Get-Command { $script:RepairProbe } -ParameterFilter { $Name -eq 'Repair-WinGetPackageManager' }
-        Mock Get-Module { $null } -ParameterFilter { $Name -eq 'Microsoft.WinGet.Client' }
+        Mock Get-ProfileWinGetClientModule {
+            [pscustomobject]@{ ExportedCommands = @{ 'Repair-WinGetPackageManager' = $script:RepairProbe } }
+        }
         Mock Get-ProfileWinGetPath { $script:VersionProbe }
+    }
+
+    It 'installe la version de référence seulement si nécessaire puis vérifie ses exports' {
+        Mock Get-ProfileWinGetClientModule { } -ParameterFilter { -not $RequiredVersion }
+        Mock Get-PSRepository { [pscustomobject]@{ SourceLocation = 'https://www.powershellgallery.com/api/v2' } }
+        Mock Get-PackageProvider { [pscustomobject]@{ Version = '1.0' } }
+        Mock Install-Module { }
+        Set-Content -LiteralPath $script:VersionProbe -Value @('@echo off', 'echo v1.2.3') -Encoding ascii
+        Update-WinGetPrerequisite -Confirm:$false
+        Should -Invoke Install-Module -Times 1 -Exactly -ParameterFilter {
+            $Name -eq 'Microsoft.WinGet.Client' -and $RequiredVersion -eq '1.29.380' -and $Repository -eq 'PSGallery'
+        }
+        Should -Invoke Get-ProfileWinGetClientModule -Times 1 -Exactly -ParameterFilter { $RequiredVersion -eq '1.29.380' }
     }
 
     It 'refuse une sortie de version suivie du code natif 17' {
@@ -647,6 +698,27 @@ Describe 'Démarrage du profil interactif complet' {
         foreach ($name in $savedEnvironment.Keys) {
             [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name])
         }
+    }
+
+    It 'initialise les deux portées identiques une fois et permet le rechargement explicite' {
+        Copy-Item -LiteralPath $fixtureProfile -Destination (Join-Path $caseDirectory 'profile.ps1')
+        Set-Content -LiteralPath $script:FixtureLocalProfile -Value '$startupCounts.Local++'
+        $shell.Runspace.SessionStateProxy.SetVariable('PROFILE', [pscustomobject]@{
+            CurrentUserCurrentHost = $fixtureProfile
+            CurrentUserAllHosts = Join-Path $caseDirectory 'profile.ps1'
+        })
+        $null = $shell.AddScript({
+            $startupCounts = @{ Local = 0; Attach = 0 }
+            function Invoke-FixtureAttach { $startupCounts.Attach++ }
+            Set-Alias -Name Start-PsmuxWorkspace -Value Invoke-FixtureAttach
+            . $PROFILE.CurrentUserAllHosts
+            . $PROFILE.CurrentUserCurrentHost
+            "$($startupCounts.Local)/$($startupCounts.Attach)"
+            . Import-PowerShellProfile
+            "$($startupCounts.Local)/$($startupCounts.Attach)"
+        })
+        @($shell.Invoke()) | Should -Be @('1/1', '2/2')
+        $shell.Streams.Error.Count | Should -Be 0
     }
 
     It 'conserve les variables homonymes et les définitions du profil local après deux chargements' {

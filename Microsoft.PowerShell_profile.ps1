@@ -70,6 +70,17 @@ if (-not (Test-ProfileInteractiveSession)) {
     return
 }
 
+# PowerShell charge AllHosts avant CurrentHost. Consommer le marqueur une seule fois.
+if ($PSCommandPath -eq $PROFILE.CurrentUserCurrentHost -and
+    (Get-Variable -Name ProfileAllHostsStartup -ValueOnly -ErrorAction Ignore) -eq $PROFILE.CurrentUserAllHosts -and
+    $PROFILE.CurrentUserAllHosts) {
+    Remove-Variable -Name ProfileAllHostsStartup
+    if ((Get-FileHash -LiteralPath $PSCommandPath).Hash -eq (Get-FileHash -LiteralPath $PROFILE.CurrentUserAllHosts).Hash) {
+        return
+    }
+}
+if ($PSCommandPath -eq $PROFILE.CurrentUserAllHosts) { Set-Variable -Name ProfileAllHostsStartup -Value $PSCommandPath }
+
 # =============================================================================
 # 1. Initialisation
 # =============================================================================
@@ -232,23 +243,37 @@ function Invoke-ProfileWinGetCommand {
 }
 
 
-function Import-ProfileWinGetClientModule {
-    <#
-    .SYNOPSIS
-        Charge le module Microsoft.WinGet.Client requis par les contrôles.
-    #>
+function Get-ProfileWinGetClientModule {
     [CmdletBinding()]
-    param()
+    param([version] $RequiredVersion)
 
-    if (
-        $null -eq (
-            Get-Command -Name Get-WinGetPackage -ErrorAction SilentlyContinue
-        ) -or
-        $null -eq (
-            Get-Command -Name Find-WinGetPackage -ErrorAction SilentlyContinue
-        )
-    ) {
-        Import-Module -Name Microsoft.WinGet.Client -ErrorAction Stop
+    $requirements = @{
+        'Get-WinGetPackage' = 'Id', 'Source', 'MatchOption', 'ErrorAction'
+        'Find-WinGetPackage' = 'Id', 'Source', 'MatchOption', 'ErrorAction'
+        'Repair-WinGetPackageManager' = 'Force', 'Latest', 'ErrorAction'
+    }
+    $candidates = Get-Module -ListAvailable -Name Microsoft.WinGet.Client |
+        Where-Object {
+            $_.Guid -eq 'e11157e2-cd24-4250-83b8-c6654ea4926a' -and
+            ([string] $_.RepositorySourceLocation).TrimEnd('/') -eq 'https://www.powershellgallery.com/api/v2' -and
+            (-not $RequiredVersion -or $_.Version -eq $RequiredVersion)
+        } | Sort-Object Version -Descending
+    foreach ($candidate in $candidates) {
+        try {
+            $module = Import-Module -Name $candidate.Path -PassThru -Scope Local -ErrorAction Stop
+            $compatible = $true
+            foreach ($name in $requirements.Keys) {
+                $command = $module.ExportedCommands[$name]
+                if (-not $command -or $command.CommandType -ne 'Cmdlet' -or
+                    $command.Source -ne 'Microsoft.WinGet.Client' -or
+                    @($requirements[$name] | Where-Object { -not $command.Parameters.ContainsKey($_) }).Count) {
+                    $compatible = $false
+                    break
+                }
+            }
+            if ($compatible) { return $module }
+        }
+        catch { Write-Verbose "Module WinGet $($candidate.Version) indisponible : $($_.Exception.Message)" }
     }
 }
 
@@ -265,9 +290,10 @@ function Get-ProfileWinGetInstalledPackage {
         [string] $PackageId
     )
 
-    Import-ProfileWinGetClientModule
+    $module = Get-ProfileWinGetClientModule
+    if (-not $module) { throw "Microsoft.WinGet.Client incompatible ou absent. Exécutez Update-WinGetPrerequisite." }
 
-    return Get-WinGetPackage `
+    return & $module.ExportedCommands['Get-WinGetPackage'] `
         -Id $PackageId `
         -Source 'winget' `
         -MatchOption EqualsCaseInsensitive `
@@ -290,9 +316,10 @@ function Get-ProfileWinGetAvailableVersion {
         [string] $PackageId
     )
 
-    Import-ProfileWinGetClientModule
+    $module = Get-ProfileWinGetClientModule
+    if (-not $module) { throw "Microsoft.WinGet.Client incompatible ou absent. Exécutez Update-WinGetPrerequisite." }
 
-    $package = Find-WinGetPackage `
+    $package = & $module.ExportedCommands['Find-WinGetPackage'] `
         -Id $PackageId `
         -Source 'winget' `
         -MatchOption EqualsCaseInsensitive `
@@ -785,25 +812,13 @@ function Update-WinGetPrerequisite {
         }
     }
 
-    $winGetClientModule = Get-Module -ListAvailable `
-        -Name Microsoft.WinGet.Client |
-        Sort-Object -Property Version -Descending |
-        Select-Object -First 1
-
-    if ($null -ne $winGetClientModule) {
-        Import-Module -Name Microsoft.WinGet.Client -Force -ErrorAction Stop
-    }
-
-    $repairCommand = Get-Command -Name Repair-WinGetPackageManager `
-        -ErrorAction SilentlyContinue
-
-    $requiresCurrentModule = (
-        $null -eq $repairCommand -or
-        -not $repairCommand.Parameters.ContainsKey('Force') -or
-        -not $repairCommand.Parameters.ContainsKey('Latest')
-    )
-
-    if ($requiresCurrentModule) {
+    $module = Get-ProfileWinGetClientModule
+    if (-not $module) {
+        $referenceVersion = [version] '1.29.380'
+        $repository = Get-PSRepository -Name PSGallery -ErrorAction Stop
+        if ($repository.SourceLocation.TrimEnd('/') -ne 'https://www.powershellgallery.com/api/v2') {
+            throw 'La source PSGallery configurée ne correspond pas au dépôt officiel.'
+        }
         $nugetProvider = Get-PackageProvider -Name NuGet -ListAvailable `
             -ErrorAction SilentlyContinue |
             Sort-Object -Property Version -Descending |
@@ -814,20 +829,18 @@ function Update-WinGetPrerequisite {
                 -Force -Confirm:$false -ErrorAction Stop
         }
 
-        Install-Module -Name Microsoft.WinGet.Client `
+        Install-Module -Name Microsoft.WinGet.Client -RequiredVersion $referenceVersion `
             -Repository PSGallery `
             -Scope CurrentUser `
             -Force `
             -Confirm:$false `
             -ErrorAction Stop
 
-        Import-Module -Name Microsoft.WinGet.Client -Force -ErrorAction Stop
-
-        $repairCommand = Get-Command -Name Repair-WinGetPackageManager `
-            -ErrorAction Stop
+        $module = Get-ProfileWinGetClientModule -RequiredVersion $referenceVersion
+        if (-not $module) { throw "La version WinGet de référence $referenceVersion reste inutilisable." }
     }
 
-    $null = & $repairCommand -Force -Latest -ErrorAction Stop
+    $null = & $module.ExportedCommands['Repair-WinGetPackageManager'] -Force -Latest -ErrorAction Stop
 
     $currentWingetPath = Get-ProfileWinGetPath
 
@@ -1206,6 +1219,7 @@ function Import-PowerShellProfile {
     if ($MyInvocation.InvocationName -ne '.') {
         throw 'Rechargement refusé sans dot-sourcing. Exécutez : . Import-PowerShellProfile (point suivi d''une espace).'
     }
+    Remove-Variable -Name ProfileAllHostsStartup -ErrorAction Ignore
     . (& {
         param($requestedPath)
         $file = Get-Item -LiteralPath $requestedPath -Force -ErrorAction Ignore
