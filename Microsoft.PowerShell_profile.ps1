@@ -1352,7 +1352,63 @@ function Start-PsmuxWorkspace {
 
 
 # =============================================================================
-# 9. Configuration locale facultative
+# 9. Alias
+# =============================================================================
+
+function Install-GitAlias {
+    <#
+    .SYNOPSIS
+        Ajoute les alias manquants à la configuration Git globale de l'utilisateur.
+    .DESCRIPTION
+        À lancer une fois sur demande. Les alias existants sont conservés.
+        Les raccourcis s'utilisent avec Git, par exemple git st ou git hist.
+    .EXAMPLE
+        Install-GitAlias -WhatIf
+    .EXAMPLE
+        Install-GitAlias
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+
+    $aliases = [ordered]@{
+        st      = 'status -sb'
+        br      = 'branch'
+        sw      = 'switch'
+        last    = 'log -1 --stat'
+        cm      = 'commit -m'
+        unstage = 'restore --staged .'
+        amend   = 'commit --amend --no-edit'
+        graph   = 'log --graph --decorate --oneline --all'
+        lg      = 'log --color --graph --pretty=oneline --abbrev-commit --all'
+        hist    = "log --graph --pretty=tformat:'%h%d %s | %an | %ar' --all"
+        fp      = 'fetch --prune'
+        rb      = 'rebase'
+    }
+
+    $git = (Get-Command -Name git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    # git config --get-all renvoie 1 lorsque la clé est absente.
+    $PSNativeCommandUseErrorActionPreference = $false
+    foreach ($entry in $aliases.GetEnumerator()) {
+        $key = "alias.$($entry.Key)"
+        $values = @(& $git config --global --includes --get-all $key)
+        if ($LASTEXITCODE -eq 0) {
+            if ($values.Count -ne 1 -or $values[0] -cne $entry.Value) {
+                Write-Warning "Définition existante de '$key' conservée dans la configuration Git globale."
+            }
+            continue
+        }
+        if ($LASTEXITCODE -ne 1) { throw "Échec de lecture de '$key' dans Git (code $LASTEXITCODE)." }
+
+        if ($PSCmdlet.ShouldProcess("Git global : $key", "Ajouter '$($entry.Value)'")) {
+            & $git config --global $key $entry.Value
+            if ($LASTEXITCODE -ne 0) { throw "Échec d'écriture de '$key' dans Git (code $LASTEXITCODE)." }
+        }
+    }
+}
+
+
+# =============================================================================
+# 10. Configuration locale facultative
 # =============================================================================
 
 # Ce fichier permet de séparer les réglages propres à une machine du profil
@@ -1371,7 +1427,7 @@ if (Test-Path -LiteralPath "$PSScriptRoot/Microsoft.PowerShell_profile.local.ps1
 }
 
 # =============================================================================
-# 10. Diagnostic du temps de chargement
+# 11. Diagnostic du temps de chargement
 # =============================================================================
 
 # Mesure uniquement ce fichier (local compris), pas le démarrage complet du terminal.

@@ -637,6 +637,64 @@ Describe 'Chargement isolé et non-régression' {
 
 }
 
+Describe 'Installation des alias Git' {
+    BeforeEach {
+        $script:PreviousGitConfig = $env:GIT_CONFIG_GLOBAL
+        $env:GIT_CONFIG_GLOBAL = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+    }
+
+    AfterEach {
+        $env:GIT_CONFIG_GLOBAL = $script:PreviousGitConfig
+    }
+
+    It 'installe les douze définitions exactes et ne réécrit rien au second appel' {
+        Install-GitAlias
+        @(git config --global --list | Sort-Object) | Should -BeExactly @(
+            'alias.amend=commit --amend --no-edit'
+            'alias.br=branch'
+            'alias.cm=commit -m'
+            'alias.fp=fetch --prune'
+            'alias.graph=log --graph --decorate --oneline --all'
+            "alias.hist=log --graph --pretty=tformat:'%h%d %s | %an | %ar' --all"
+            'alias.last=log -1 --stat'
+            'alias.lg=log --color --graph --pretty=oneline --abbrev-commit --all'
+            'alias.rb=rebase'
+            'alias.st=status -sb'
+            'alias.sw=switch'
+            'alias.unstage=restore --staged .'
+        )
+        # Le verrou fait échouer toute tentative de réécriture.
+        Set-Content -LiteralPath "$env:GIT_CONFIG_GLOBAL.lock" -Value ''
+        Install-GitAlias -WarningAction Stop
+    }
+
+    It 'préserve un alias personnalisé et ajoute les autres' {
+        git config --global alias.st 'status --short'
+        Install-GitAlias -WarningVariable notices -WarningAction SilentlyContinue
+        $notices | Should -HaveCount 1
+        $notices[0].Message | Should -Match 'alias\.st'
+        git config --global --get-all alias.st | Should -BeExactly 'status --short'
+        git config --global --get alias.br | Should -BeExactly 'branch'
+    }
+
+    It 'ne crée aucun fichier en simulation' {
+        Install-GitAlias -WhatIf
+        $env:GIT_CONFIG_GLOBAL | Should -Not -Exist
+    }
+
+    It 'signale une configuration illisible sans la modifier' {
+        Set-Content -LiteralPath $env:GIT_CONFIG_GLOBAL -Value '[section invalide'
+        { Install-GitAlias 2>$null } | Should -Throw '*lecture*'
+        Get-Content -LiteralPath $env:GIT_CONFIG_GLOBAL | Should -BeExactly '[section invalide'
+    }
+
+    It 'signale un échec d''écriture lorsque Git ne peut pas verrouiller le fichier' {
+        Set-Content -LiteralPath "$env:GIT_CONFIG_GLOBAL.lock" -Value ''
+        { Install-GitAlias 2>$null } | Should -Throw '*écriture*'
+        $env:GIT_CONFIG_GLOBAL | Should -Not -Exist
+    }
+}
+
 Describe 'Démarrage du profil interactif complet' {
     BeforeEach {
         $caseDirectory = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
