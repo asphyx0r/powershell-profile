@@ -1069,8 +1069,9 @@ function Get-ShellAdminStatus {
         throw [PlatformNotSupportedException]::new('Get-ShellAdminStatus est disponible uniquement sous Windows.')
     }
 
-    if (-not ('PowerShellProfile.ShellAdminStatus' -as [type])) {
-        Add-Type -ErrorAction Stop -TypeDefinition @'
+    $statusType = 'PowerShellProfile.ShellAdminStatus' -as [type]
+    if (-not $statusType) {
+        $adminSource = @'
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
@@ -1128,9 +1129,32 @@ namespace PowerShellProfile
     }
 }
 '@
+        # Le profil reste autonome. Ne jamais mémoriser les privilèges du processus.
+        $dll = "$PSCommandPath.admin.dll"
+        if ($PSCommandPath -and [IO.File]::Exists($dll) -and [IO.File]::Exists("$dll.sha256")) {
+            try {
+                $bytes = [IO.File]::ReadAllBytes($dll)
+                $sha256 = [Security.Cryptography.SHA256]
+                $sourceHash = [Convert]::ToHexString($sha256::HashData([Text.Encoding]::UTF8.GetBytes($adminSource)))
+                $dllHash = [Convert]::ToHexString($sha256::HashData($bytes))
+                $expected = "$([System.Environment]::Version.Major) $sourceHash $dllHash"
+                if ([IO.File]::ReadAllText("$dll.sha256") -ceq $expected) {
+                    # Charger les octets vérifiés sans verrouiller le fichier lors des mises à jour.
+                    $assembly = [Reflection.Assembly]::Load($bytes)
+                    $statusType = $assembly.GetType('PowerShellProfile.ShellAdminStatus', $true)
+                }
+            }
+            catch {
+                $loadError = $_
+                Write-Verbose -Message "Compilation en mémoire après échec de chargement : $($loadError.Exception.Message)"
+            }
+        }
+        if (-not $statusType) {
+            $statusType = Add-Type -TypeDefinition $adminSource -PassThru -ErrorAction Stop
+        }
     }
 
-    [PowerShellProfile.ShellAdminStatus]::GetCurrent()
+    $statusType::GetCurrent()
 }
 
 & {
@@ -1140,12 +1164,12 @@ namespace PowerShellProfile
     if ($null -eq $publishedVersion -or $publishedVersion.Options -eq 'ReadOnly') {
         New-Variable -Name PowerShellProfileVersion -Value $version -Option ReadOnly -Scope 1 -Force
     }
+    if (Test-ProfileInsidePsmux) { return }
+
     Write-Information -MessageData ('{0} v{1}' -f (Split-Path -Leaf $PSCommandPath), $version) `
         -InformationAction Continue
-}
 
-if ($IsWindows) {
-    & {
+    if ($IsWindows) {
         try {
             $shellAdminStatus = Get-ShellAdminStatus -ErrorAction Stop
             $accountAdmin = $shellAdminStatus.AccountAdmin.ToString().ToLowerInvariant()
@@ -1299,7 +1323,24 @@ function Test-PowerShellProfile {
     # Get-ChildItem, y compris celles définies via $PSStyle.FileInfo.
     # 'Terminal-Icons'
 ) | ForEach-Object {
-    if (-not (Get-Module -Name $_) -and (Get-Module -ListAvailable -Name $_)) {
+    if (Get-Module -Name $_) { return }
+    # Un dossier (même versionné) ou un fichier candidat suffit pour laisser PowerShell choisir le module.
+    if ($_ -eq 'posh-git' -and -not (& {
+        foreach ($directory in $env:PSModulePath.Split([IO.Path]::PathSeparator)) {
+            if (-not [IO.Path]::IsPathFullyQualified($directory)) { return $true }
+            try {
+                if ([IO.Directory]::GetFileSystemEntries($directory, 'posh-git*').Length) { return $true }
+            }
+            catch [IO.DirectoryNotFoundException] { continue }
+            catch {
+                $lookupError = $_
+                Write-Verbose -Message $lookupError.Exception.Message
+                return $true
+            }
+        }
+        return $false
+    })) { return }
+    if (Get-Module -ListAvailable -Name $_) {
         try { Import-Module -Name $_ -Scope Local -ErrorAction Stop }
         catch {
             Write-Warning "Impossible de charger le module facultatif : $($_.Exception.Message)"
@@ -1336,10 +1377,6 @@ function Start-PsmuxWorkspace {
     try {
         if (-not (Test-Path -LiteralPath $psmuxInit -PathType Leaf -ErrorAction Stop)) {
             Write-Warning "Le compagnon PSMux est introuvable : '$psmuxInit'."
-            return
-        }
-        if (-not (Get-Command -Name psmux -CommandType Application -ErrorAction SilentlyContinue)) {
-            Write-Warning "L'exécutable psmux est introuvable dans PATH."
             return
         }
         & $psmuxInit -Workspace ($PsmuxWorkspace ?? @{}) -ErrorAction Stop

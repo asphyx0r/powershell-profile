@@ -707,6 +707,7 @@ Describe 'Démarrage du profil interactif complet' {
         $shell = [powershell]::Create()
         $shell.Runspace.SessionStateProxy.SetVariable('fixtureProfile', $fixtureProfile)
         $shell.Runspace.SessionStateProxy.SetVariable('moduleQueries', [Collections.Generic.List[string]]::new())
+        $shell.Runspace.SessionStateProxy.SetVariable('muxQueries', [Collections.Generic.List[string]]::new())
         $shell.Runspace.SessionStateProxy.SetVariable('admin', $false)
         $shell.Runspace.SessionStateProxy.SetVariable('elevated', $false)
         $savedEnvironment = @{}
@@ -726,6 +727,7 @@ Describe 'Démarrage du profil interactif complet' {
                 [CmdletBinding()]
                 param([string] $Name, [string] $CommandType)
                 if ($Name -eq 'psmux') {
+                    $muxQueries.Add($Name)
                     if (-not $missingPsmux) { [pscustomobject]@{ CommandType = 'Application' } }
                     return
                 }
@@ -742,7 +744,7 @@ Describe 'Démarrage du profil interactif complet' {
                 if ($ListAvailable) {
                     $fixtureDirectory = Split-Path -Parent $fixtureProfile
                     Microsoft.PowerShell.Core\Get-Module @PSBoundParameters | Where-Object {
-                        (Split-Path -Parent $_.ModuleBase) -eq $fixtureDirectory
+                        $_.ModuleBase.StartsWith($fixtureDirectory + [IO.Path]::DirectorySeparatorChar)
                     }
                 }
                 else { Microsoft.PowerShell.Core\Get-Module @PSBoundParameters }
@@ -824,6 +826,47 @@ Describe 'Démarrage du profil interactif complet' {
         else { $messages | Should -HaveCount 1 }
     }
 
+    It 'conserve la version et les fonctions sans bannière ni calcul des droits dans psmux (<Marker>)' -ForEach @(
+        @{ Marker = 'PSMUX_ACTIVE'; Value = '1' }
+        @{ Marker = 'PSMUX_SESSION'; Value = 'main' }
+        @{ Marker = 'TMUX'; Value = 'psmux,123,0' }
+    ) {
+        [Environment]::SetEnvironmentVariable($Marker, $Value)
+        $null = $shell.AddScript({
+            function Get-FixtureAdminStatus { throw 'Calcul automatique inattendu' }
+            . $fixtureProfile
+            Get-Variable -Name PowerShellProfileVersion
+            Remove-Alias -Name Get-ShellAdminStatus
+            if ($IsWindows) { Get-ShellAdminStatus }
+        })
+        $result = @($shell.Invoke())
+        $shell.Streams.Information | Should -BeNullOrEmpty
+        $shell.Streams.Warning | Should -BeNullOrEmpty
+        $shell.Streams.Error | Should -BeNullOrEmpty
+        $result[0].Value | Should -Match '^\d+\.\d+\.\d+$'
+        $result[0].Options | Should -Be 'ReadOnly'
+        if ($IsWindows) {
+            $result[1].AccountAdmin | Should -BeOfType ([bool])
+            $result[1].IsShellElevated | Should -BeOfType ([bool])
+        }
+    }
+
+    It 'conserve la bannière avec un marqueur TMUX générique' {
+        $env:TMUX = '/tmp/tmux-1000/default,123,0'
+        $null = $shell.AddScript({ . $fixtureProfile }).Invoke()
+        $shell.Streams.Information[0].MessageData | Should -Match '^Microsoft\.PowerShell_profile\.ps1 v'
+        $shell.Streams.Error | Should -BeNullOrEmpty
+    }
+
+    It 'affiche uniquement la durée en mode debug dans psmux' {
+        $env:PSMUX_ACTIVE = '1'
+        $env:POWERSHELL_PROFILE_DEBUG = '1'
+        $null = $shell.AddScript({ . $fixtureProfile }).Invoke()
+        $shell.Streams.Information | Should -HaveCount 1
+        $shell.Streams.Information[0].MessageData | Should -Match '^Profil PowerShell chargé en .+ ms\.$'
+        $shell.Streams.Error | Should -BeNullOrEmpty
+    }
+
     It 'ajoute la durée à la bannière uniquement en mode debug' {
         $env:POWERSHELL_PROFILE_DEBUG = '1'
         $null = $shell.AddScript({ . $fixtureProfile }).Invoke()
@@ -857,13 +900,18 @@ Describe 'Démarrage du profil interactif complet' {
         Set-Content -LiteralPath $script:FixtureLocalProfile -Value '$PsmuxWorkspace = @{ MainToolsPath = ''test'' }'
         $shell.Runspace.SessionStateProxy.SetVariable('missingPsmux', ($Missing -eq 'psmux'))
         if ($Missing -eq 'psmux') {
-            Set-Content -LiteralPath $script:FixtureCompanion -Value 'throw ''compagnon appelé malgré le binaire absent'''
+            $companion = Join-Path (Split-Path -Parent $PSScriptRoot) 'tools/Initialize-PsmuxWorkspace.ps1'
+            Copy-Item -LiteralPath $companion -Destination $script:FixtureCompanion
+            $null = $shell.AddScript({ Set-Alias -Name Test-PsmuxInitInteractiveSession -Value Test-FixtureInteractive })
+            $null = $shell.Invoke()
+            $shell.Commands.Clear()
         }
         else { Remove-Item -LiteralPath $script:FixtureCompanion }
         $null = $shell.AddScript({ . $fixtureProfile; prompt })
         @($shell.Invoke()) | Should -Not -BeNullOrEmpty
         $shell.Streams.Warning | Should -HaveCount 1
         $shell.Streams.Warning[0].Message | Should -Match $Diagnostic
+        if ($Missing -eq 'psmux') { $shell.Runspace.SessionStateProxy.GetVariable('muxQueries').Count | Should -Be 1 }
         $shell.Streams.Error | Should -BeNullOrEmpty
     }
 
@@ -871,6 +919,7 @@ Describe 'Démarrage du profil interactif complet' {
         Set-Content -LiteralPath $script:FixtureCompanion -Value 'param([hashtable] $Workspace) $Workspace.Count'
         $null = $shell.AddScript({ . $fixtureProfile; Start-PsmuxWorkspace })
         @($shell.Invoke()) | Should -Be @(0, 0)
+        $shell.Runspace.SessionStateProxy.GetVariable('muxQueries').Count | Should -Be 0
         $shell.Streams.Warning | Should -BeNullOrEmpty
         $shell.Streams.Error | Should -BeNullOrEmpty
     }
@@ -910,7 +959,8 @@ Describe 'Démarrage du profil interactif complet' {
         $null = $shell.AddScript({ . $fixtureProfile; $moduleQueries })
         $queries = @($shell.Invoke())
         $queries | Should -Contain 'PSReadLine/True'
-        $queries | Should -Contain 'posh-git/True'
+        $queries | Should -Contain 'posh-git/False'
+        $queries | Should -Not -Contain 'posh-git/True'
         $queries | Should -Not -Contain 'ZLocation/True'
         $queries | Should -Not -Contain 'Terminal-Icons/True'
         $shell.Streams.Warning | Should -BeNullOrEmpty
@@ -927,6 +977,21 @@ function Get-FixtureReadLine { 'chargé' }
 '@
         $null = $shell.AddScript({ . $fixtureProfile; Get-FixtureReadLine })
         @($shell.Invoke()) | Should -Be @('UpArrow/HistorySearchBackward', 'DownArrow/HistorySearchForward', 'chargé')
+        $shell.Streams.Warning | Should -BeNullOrEmpty
+        $shell.Streams.Error | Should -BeNullOrEmpty
+    }
+
+    It 'importe posh-git après son installation dans un répertoire versionné' {
+        $null = $shell.AddScript({ . $fixtureProfile })
+        $null = $shell.Invoke()
+        $shell.Commands.Clear()
+        $versionDirectory = Join-Path $caseDirectory 'posh-git/1.2.3'
+        $null = New-Item -ItemType Directory -Path $versionDirectory -Force
+        Set-Content -LiteralPath (Join-Path $versionDirectory 'posh-git.psm1') -Value "function Get-FixtureGitStatus { 'OK' }"
+        New-ModuleManifest -Path (Join-Path $versionDirectory 'posh-git.psd1') -ModuleVersion '1.2.3' `
+            -RootModule 'posh-git.psm1' -FunctionsToExport 'Get-FixtureGitStatus'
+        $null = $shell.AddScript({ . Import-PowerShellProfile -Path $fixtureProfile; Get-FixtureGitStatus })
+        @($shell.Invoke()) | Should -Be @('OK')
         $shell.Streams.Warning | Should -BeNullOrEmpty
         $shell.Streams.Error | Should -BeNullOrEmpty
     }

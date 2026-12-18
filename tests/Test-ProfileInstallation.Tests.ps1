@@ -13,6 +13,14 @@ BeforeAll {
         $function | Should -Not -BeNullOrEmpty
         return $function
     }
+    function Test-InstalledAdminStatus([string] $Path, [int] $ExpectedCompilations) {
+        $probe = Join-Path -Path $PSScriptRoot -ChildPath 'Test-WindowsAdminContext.ps1'
+        $output = & $script:PwshExecutable -NoProfile -NonInteractive -File $probe -InstalledProfile $Path 2>&1
+        $LASTEXITCODE | Should -Be 0 -Because ($output -join [Environment]::NewLine)
+        $observed = ($output -join [Environment]::NewLine) | ConvertFrom-Json
+        $observed.Success | Should -BeTrue
+        $observed.Compilations | Should -Be $ExpectedCompilations
+    }
     function Initialize-InstallInterleaving([string] $FunctionName, [scriptblock] $Action) {
         $function = Get-InstallerFunction -FunctionName $FunctionName
         $entryLine = $function.Body.EndBlock.Statements[0].Extent.StartLineNumber
@@ -837,6 +845,7 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         $plan | Should -Match ([regex]::Escape((Join-Path $script:RepoRoot 'Microsoft.PowerShell_profile.ps1')))
         $plan | Should -Match ([regex]::Escape((Join-Path $script:RepoRoot 'tools/Initialize-PsmuxWorkspace.ps1')))
         $plan | Should -Match ([regex]::Escape((Join-Path $script:RepoRoot 'Microsoft.PowerShell_profile.local.ps1')))
+        if ($IsWindows) { $plan | Should -Match 'Microsoft.PowerShell_profile.ps1.admin.dll' }
         $script:Destination | Should -Not -Exist
         @(Get-ChildItem -LiteralPath $caseDirectory -Force).Count | Should -Be 0
     }
@@ -855,7 +864,52 @@ $PROFILE.CurrentUserAllHosts = Join-Path $Destination 'All.txt'
         $localName = 'Microsoft.PowerShell_profile.local.ps1'
         (Get-FileHash -LiteralPath (Join-Path $script:Destination $localName)).Hash |
             Should -Be (Get-FileHash -LiteralPath (Join-Path $script:RepoRoot $localName)).Hash
-        @(Get-ChildItem -LiteralPath $script:Destination -Force).Count | Should -Be 3
+        $expectedCount = if ($IsWindows) { 5 } else { 3 }
+        @(Get-ChildItem -LiteralPath $script:Destination -Force).Count | Should -Be $expectedCount
+        if ($IsWindows) {
+            $dll = Join-Path $script:Destination "$ProfileName.admin.dll"
+            $dll | Should -Exist
+            "$dll.sha256" | Should -Exist
+            (Get-Content -LiteralPath "$dll.sha256" -Raw) | Should -Match (Get-FileHash -LiteralPath $dll).Hash
+            Test-InstalledAdminStatus -Path (Join-Path $script:Destination $ProfileName) -ExpectedCompilations 0
+        }
+    }
+
+    It 'recompile une fois en mémoire si la DLL est incompatible, altérée ou absente' -Skip:(-not $IsWindows) {
+        $installed = Invoke-CaseInstaller @('--target', 'Current', '--force')
+        $installed.Code | Should -Be 0 -Because $installed.Text
+        $path = Join-Path $script:Destination 'Microsoft.PowerShell_profile.ps1'
+        $dll = "$path.admin.dll"
+        $checksum = [IO.File]::ReadAllText("$dll.sha256")
+        [IO.File]::WriteAllText("$dll.sha256", ($checksum -replace '^\d+', '0'))
+        Test-InstalledAdminStatus -Path $path -ExpectedCompilations 1
+        [IO.File]::WriteAllText("$dll.sha256", $checksum)
+        [IO.File]::WriteAllText($dll, 'fichier invalide')
+        Test-InstalledAdminStatus -Path $path -ExpectedCompilations 1
+        [IO.File]::ReadAllText($dll) | Should -BeExactly 'fichier invalide'
+        Remove-Item -LiteralPath $dll
+        Test-InstalledAdminStatus -Path $path -ExpectedCompilations 1
+        $dll | Should -Not -Exist
+    }
+
+    It 'sauvegarde et restaure les fichiers administrateur lors du remplacement' -Skip:(-not $IsWindows) {
+        $null = New-Item -ItemType Directory -Path $script:Destination
+        $path = Join-Path $script:Destination 'Microsoft.PowerShell_profile.ps1'
+        $files = @("$path.admin.dll", "$path.admin.dll.sha256")
+        foreach ($file in @($path) + $files) { [IO.File]::WriteAllText($file, 'original') }
+        $lock = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+        try { $failed = Invoke-CaseInstaller @('--target', 'Current', '--force', '--verbose') }
+        finally { $lock.Dispose() }
+        $failed.Code | Should -Be 1
+        $failed.Text | Should -Match 'Rolling back admin dll file'
+        foreach ($file in $files) { [IO.File]::ReadAllText($file) | Should -BeExactly 'original' }
+        $retry = Invoke-CaseInstaller @('--target', 'Current', '--force')
+        $retry.Code | Should -Be 0 -Because $retry.Text
+        foreach ($file in $files) {
+            $backup = Get-ChildItem -LiteralPath $script:Destination -Filter "$([IO.Path]::GetFileName($file)).bak-*"
+            $backup | Should -HaveCount 1
+            [IO.File]::ReadAllText($backup.FullName) | Should -BeExactly 'original'
+        }
     }
 
     It 'remplace les réglages locaux avec sauvegarde après accord (<Answer>, force <Force>)' -ForEach @(

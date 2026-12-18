@@ -185,17 +185,28 @@ function Assert-ReadableFile([string] $Path) {
     }
 }
 
-function Get-ValidatedScriptHash([string] $Path) {
+function Get-ValidatedScriptHash([string] $Path, [ref] $AdminSource) {
     $bytes = [System.IO.MemoryStream]::new([System.IO.File]::ReadAllBytes($Path), $false)
     $reader = [System.IO.StreamReader]::new($bytes)
     try {
         $parseErrors = $null
-        $null = [System.Management.Automation.Language.Parser]::ParseInput(
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput(
             $reader.ReadToEnd(), $Path, [ref] $null, [ref] $parseErrors
         )
         if ($parseErrors.Count -gt 0) {
             $first = $parseErrors[0]
             throw ('Invalid PowerShell syntax at {0}:{1}: {2}' -f $Path, $first.Extent.StartLineNumber, $first.Message)
+        }
+        if ($AdminSource) {
+            # Only inspect the literal in the validated repository profile. Never invoke the source profile.
+            $assignment = $ast.Find({
+                param($node)
+                $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+                    $node.Left.Extent.Text -eq '$adminSource' -and
+                    $node.Right -is [Management.Automation.Language.CommandExpressionAst] -and
+                    $node.Right.Expression -is [Management.Automation.Language.StringConstantExpressionAst]
+            }, $true)
+            if ($assignment) { $AdminSource.Value = $assignment.Right.Expression.Value }
         }
         $bytes.Position = 0
         return (Get-FileHash -InputStream $bytes -Algorithm SHA256 -ErrorAction Stop).Hash
@@ -524,7 +535,7 @@ function Confirm-FileReplacement([string] $Path, [string] $Description, [bool] $
 
 function Get-CompanionFilePlan(
     [string] $Label, [string] $SourcePath, [string] $TargetPath, [bool] $Required,
-    [bool] $SharedDirectory, [switch] $KeepIdentical
+    [bool] $SharedDirectory, [switch] $KeepIdentical, [string] $Generated
 ) {
     $description = $Label.ToLowerInvariant()
     $sourceExists = Test-Path -LiteralPath $SourcePath -PathType Leaf
@@ -542,8 +553,8 @@ function Get-CompanionFilePlan(
         Write-CliWarning "$Label file was not found and will not be installed: $SourcePath"
     }
 
-    $hash = if ($sourceExists) { Get-ValidatedScriptHash -Path $SourcePath }
-    $mark = if ($sourceExists) { Get-InternetMarkHash -Path $SourcePath }
+    $hash = if ($sourceExists -and -not $Generated) { Get-ValidatedScriptHash -Path $SourcePath }
+    $mark = if ($sourceExists -and -not $Generated) { Get-InternetMarkHash -Path $SourcePath }
     $inPlace = $sourceExists -and (Test-PathsEqual $SourcePath $TargetPath)
     $identical = $false
     if ($sourceExists -and $targetExists -and -not $inPlace -and ($SharedDirectory -or $KeepIdentical)) {
@@ -557,6 +568,7 @@ function Get-CompanionFilePlan(
     $install = $sourceExists -and -not $inPlace -and -not $identical
     [pscustomobject]@{
         Label = $Label
+        Generated = $Generated
         SourcePath = $SourcePath
         TargetPath = $TargetPath
         SourceExists = $sourceExists
@@ -618,9 +630,16 @@ function Get-ProfileInstallationPlan([pscustomobject] $Options, [string] $Target
         ((Test-PathsEqual $targetDirectory $otherDirectory) -or
             (Get-ProfileDirectoryIdentity $targetDirectory) -ceq (Get-ProfileDirectoryIdentity $otherDirectory))
 
+    $adminSource = $null
+    $profileMark = Get-InternetMarkHash -Path $sourcePath
+    $hashParameters = @{ Path = $sourcePath }
+    if ($IsWindows -and $usesRepositoryProfile -and -not $profileMark) {
+        $hashParameters.AdminSource = [ref] $adminSource
+    }
     $context = [pscustomobject]@{
-        ProfileHash = Get-ValidatedScriptHash -Path $sourcePath
-        ProfileMark = Get-InternetMarkHash -Path $sourcePath
+        ProfileHash = Get-ValidatedScriptHash @hashParameters
+        ProfileMark = $profileMark
+        AdminSource = $adminSource
         SourcePath = $sourcePath
         TargetScope = $Options.Target
         TargetPath = $targetPath
@@ -635,6 +654,12 @@ function Get-ProfileInstallationPlan([pscustomobject] $Options, [string] $Target
             Get-CompanionFilePlan -Label 'Local settings' -SourcePath (Join-Path $sourceDirectory $localName) `
                 -TargetPath (Join-Path $targetDirectory $localName) -Required $usesRepositoryProfile `
                 -SharedDirectory $sharedDirectory -KeepIdentical
+            if ($adminSource) {
+                Get-CompanionFilePlan -Label 'Admin DLL' -SourcePath $sourcePath -Required $true `
+                    -TargetPath "$targetPath.admin.dll" -Generated 'Assembly'
+                Get-CompanionFilePlan -Label 'Admin checksum' -SourcePath $sourcePath -Required $true `
+                    -TargetPath "$targetPath.admin.dll.sha256" -Generated 'Checksum'
+            }
         )
     }
 
@@ -676,7 +701,8 @@ function Write-InstallationPlan([pscustomobject] $Context, [bool] $DryRun) {
     foreach ($file in $Context.Companions) {
         $label = $file.Label
         $description = $file.Change.Description
-        [Console]::Out.WriteLine("  $label source: $($file.SourcePath)")
+        $origin = if ($file.Generated) { "generate from $($file.SourcePath)" } else { $file.SourcePath }
+        [Console]::Out.WriteLine("  $label source: $origin")
         [Console]::Out.WriteLine("  $label target: $($file.TargetPath)")
         $action = if (-not $file.SourceExists) { 'skip; source file does not exist' }
             elseif ($file.InPlace) { 'none; source is already at the target path' }
@@ -921,24 +947,40 @@ function Install-StagedProfileFile(
     [bool] $TargetExists,
     [bool] $AllowReadOnly,
     [string] $BackupPath,
-    [bool] $VerboseLogging
+    [bool] $VerboseLogging,
+    [string] $TypeDefinition,
+    [string] $Checksum
 ) {
     $targetDirectory = [IO.Path]::GetDirectoryName($Change.Path)
     Assert-ReadableFile -Path $SourcePath
     Initialize-TargetDirectory -Path $targetDirectory -VerboseLogging $VerboseLogging
 
-    $stagingPath = Join-Path $targetDirectory ".install-profile-stage-$([guid]::NewGuid().ToString('N')).tmp"
-    $reservation = [IO.File]::Open($stagingPath, 'CreateNew', 'Write', 'None')
+    $extension = if ($TypeDefinition) { 'dll' } else { 'tmp' }
+    $stagingPath = Join-Path $targetDirectory ".install-profile-stage-$([guid]::NewGuid().ToString('N')).$extension"
+    if (-not $TypeDefinition) {
+        [IO.File]::Open($stagingPath, 'CreateNew', 'Write', 'None').Dispose()
+    }
     try {
-        $reservation.Dispose()
-        Write-DebugLog "Copying source $($Change.Description) to staging file: $stagingPath" $VerboseLogging
-        $Change.State = Copy-ProfileToStage -SourcePath $SourcePath -StagingPath $stagingPath `
-            -ValidatedHash $ValidatedHash -SourceMark $SourceMark
+        if ($TypeDefinition) {
+            Add-Type -TypeDefinition $TypeDefinition -OutputAssembly $stagingPath -ErrorAction Stop
+            $Change.State = Get-InstalledFileState -Path $stagingPath
+        }
+        elseif ($Checksum) {
+            [IO.File]::WriteAllText($stagingPath, $Checksum)
+            $Change.State = Get-InstalledFileState -Path $stagingPath
+        }
+        else {
+            Write-DebugLog "Copying source $($Change.Description) to staging file: $stagingPath" $VerboseLogging
+            $Change.State = Copy-ProfileToStage -SourcePath $SourcePath -StagingPath $stagingPath `
+                -ValidatedHash $ValidatedHash -SourceMark $SourceMark
+        }
         Write-DebugLog "Installing staged $($Change.Description) at: $($Change.Path)" $VerboseLogging
         Publish-StagedProfileFile -Change $Change -StagingPath $stagingPath -TargetExists $TargetExists `
             -AllowReadOnly $AllowReadOnly -BackupPath $BackupPath
         Assert-ProfileFileState -Path $Change.Path -Expected $Change.State
-        $null = Get-VerifiedFileHash -ExpectedPath $SourcePath -ActualPath $Change.Path
+        if (-not $TypeDefinition -and -not $Checksum) {
+            $null = Get-VerifiedFileHash -ExpectedPath $SourcePath -ActualPath $Change.Path
+        }
     }
     finally {
         if ([IO.File]::Exists($stagingPath)) {
@@ -1065,6 +1107,15 @@ try {
                 TargetExists = $file.TargetExists
                 BackupPath = $file.BackupPath
                 VerboseLogging = $options.Verbose
+            }
+            if ($file.Generated -eq 'Assembly') {
+                $parameters.TypeDefinition = $context.AdminSource
+                $assemblyChange = $file.Change
+            }
+            elseif ($file.Generated -eq 'Checksum') {
+                $sourceBytes = [Text.Encoding]::UTF8.GetBytes($context.AdminSource)
+                $sourceHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($sourceBytes))
+                $parameters.Checksum = "$([System.Environment]::Version.Major) $sourceHash $($assemblyChange.State.Hash)"
             }
             Install-StagedProfileFile @parameters
         }

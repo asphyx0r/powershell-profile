@@ -32,6 +32,15 @@ backup and replaces the file without prompting. It keeps identical settings
 in place. With `--profile`, it looks for local settings beside the selected
 source profile and installs them if present.
 
+On Windows, the installer compiles the repository profile's administrator
+check once per target. It places `.admin.dll` and `.admin.dll.sha256` beside
+the profile, appending both suffixes to its full filename. These files
+follow the same preview, confirmation, backup and rollback rules as the
+other companions. Run the installer with the PowerShell executable used by
+your initial terminal. A shell using another .NET major version compiles
+the check in memory on its first call in that process. Custom profiles
+and sources with an Internet zone mark skip precompilation.
+
 On one computer, installations targeting the same profile
 directory run one at a time. When `Current` and `All` share that directory,
 installing the second scope keeps an identical companion in place. If it needs to
@@ -83,6 +92,24 @@ You can also run this function manually. It executes the companion once.
 With the required paths configured, the companion creates any missing
 sessions and attaches to `main`. It looks for the `codex` executable only
 when it needs to create that session.
+
+The initial PowerShell console displays the profile version and Windows
+administrator status before starting PSMux. New PowerShell panes keep the
+profile's functions, UTF-8 encoding, colors and PSReadLine settings. They
+skip the banner and the automatic administrator check. Use
+`$PowerShellProfileVersion` and `Get-ShellAdminStatus` to check them on demand.
+
+Each status check reads the current process token. `AccountAdmin` includes
+administrators running with a filtered token. `IsShellElevated` reports
+whether the shell itself is elevated. Before loading the DLL, the profile
+checks the .NET major version and the SHA-256 hashes of the C# source and
+the binary. If a file is missing, incompatible or unreadable, it compiles
+the same source in memory. Reinstall the profile to rebuild the DLL.
+
+The profile checks the module search paths for a `posh-git` candidate
+before asking PowerShell to discover and import it. Installing the module
+later takes effect on the next startup or explicit reload. The PSMux
+companion resolves the executable once per workspace launch.
 
 Without local workspace settings, startup uses the existing sessions.
 
@@ -187,6 +214,12 @@ pwsh -NoProfile -File ./tests/Test-WindowsAdminContext.ps1 -Context Standard
 pwsh -NoProfile -File ./tests/Test-WindowsAdminContext.ps1 -Context FilteredAdmin
 pwsh -NoProfile -File ./tests/Test-WindowsAdminContext.ps1 -Context ElevatedAdmin
 ```
+
+The default probe requires the profile to match `HEAD`. To test an isolated
+installation, supply `-InstalledProfile` with its absolute path. The probe
+requires an exact match with the working copy and reports the file hash
+and compilation count. Two calls in a fresh process should produce zero
+compilations with a matching DLL and one with the in-memory fallback.
 
 The Windows CI tests PowerShell 7.2.11, 7.6.11 LTS and 7.7.1 in parallel.
 A separate job scans the history reachable from the checked-out commit with

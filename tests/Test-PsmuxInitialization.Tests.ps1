@@ -255,6 +255,7 @@ Describe 'Orchestration psmux robuste' {
         Should -Invoke Invoke-PsmuxCommand -Times ([int]$Main) -Exactly
         Should -Invoke Get-PsmuxInitContext -Times 0 -Exactly
         Should -Invoke Get-PsmuxInitApplicationPath -Times 0 -Exactly -ParameterFilter { $Name -eq 'codex' }
+        Should -Invoke Get-PsmuxInitApplicationPath -Times 1 -Exactly -ParameterFilter { $Name -eq 'psmux' }
     }
 
     It 'utilise exclusivement le chemin psmux résolu lorsque les sessions existent déjà' {
