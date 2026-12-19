@@ -714,7 +714,7 @@ function Invoke-ProfileWinGetPackageMaintenance {
     [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
     param(
         [Parameter(Mandatory)]
-        [ValidateSet('PowerShell', 'Fastfetch', 'Psmux')]
+        [ValidateSet('PowerShell', 'Fastfetch', 'Fzf', 'Zoxide', 'Psmux')]
         [string] $Name,
         [switch] $Force,
         [switch] $Repair
@@ -730,7 +730,12 @@ function Invoke-ProfileWinGetPackageMaintenance {
         return
     }
 
-    $packageId = if ($Name -eq 'PowerShell') { 'Microsoft.PowerShell' } else { 'Fastfetch-cli.Fastfetch' }
+    $packageId = switch ($Name) {
+        'PowerShell' { 'Microsoft.PowerShell' }
+        'Fastfetch' { 'Fastfetch-cli.Fastfetch' }
+        'Fzf' { 'junegunn.fzf' }
+        'Zoxide' { 'ajeetdsouza.zoxide' }
+    }
     $installedPackage = Get-ProfileWinGetInstalledPackage -PackageId $packageId
     if ($null -ne $installedPackage -and -not $installedPackage.IsUpdateAvailable) {
         Write-Verbose "'$Name' n'a pas de mise à jour proposée ($($installedPackage.InstalledVersion))."
@@ -897,6 +902,38 @@ function Update-FastfetchPrerequisite {
 }
 
 
+function Update-FzfPrerequisite {
+    <#
+    .SYNOPSIS
+        Prépare le module WinGet, répare WinGet puis installe ou met à jour fzf pour zi.
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param()
+
+    if ($PSCmdlet.ShouldProcess('WinGet et fzf',
+        'Préparer le module, réparer WinGet et installer ou mettre à jour fzf')) {
+        Update-WinGetPrerequisite -Confirm:$false
+        Invoke-ProfileWinGetPackageMaintenance -Name 'Fzf' -Confirm:$false
+    }
+}
+
+
+function Update-ZoxidePrerequisite {
+    <#
+    .SYNOPSIS
+        Prépare le module WinGet, répare WinGet puis installe ou met à jour zoxide.
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param()
+
+    if ($PSCmdlet.ShouldProcess('WinGet et zoxide',
+        'Préparer le module, réparer WinGet et installer ou mettre à jour zoxide')) {
+        Update-WinGetPrerequisite -Confirm:$false
+        Invoke-ProfileWinGetPackageMaintenance -Name 'Zoxide' -Confirm:$false
+    }
+}
+
+
 function Update-PsmuxPrerequisite {
     <#
     .SYNOPSIS
@@ -924,7 +961,7 @@ function Update-PsmuxPrerequisite {
 function Update-PowerShellPrerequisites {
     <#
     .SYNOPSIS
-        Installe ou met à jour WinGet, PowerShell 7, fastfetch et psmux à la demande.
+        Prépare WinGet puis installe ou met à jour PowerShell 7, fastfetch, fzf, zoxide et psmux à la demande.
     .DESCRIPTION
         -WhatIf n'effectue aucun accès réseau ni changement. Les mises à jour
         réelles ne sont pas transactionnelles : un échec tardif n'annule pas les
@@ -942,11 +979,14 @@ function Update-PowerShellPrerequisites {
     if (-not $WhatIfPreference -and (Test-ProfileInsidePsmux)) {
         throw 'La session courante est exécutée dans psmux. Utilisez une fenêtre PowerShell extérieure à psmux.'
     }
-    if ($PSCmdlet.ShouldProcess('WinGet, PowerShell 7, fastfetch et psmux',
-        'Installer/mettre à jour ; -Repair autorise une réinstallation psmux, -Force autorise la fermeture des sessions')) {
+    $action = 'Préparer le module, réparer WinGet, installer/mettre à jour ' +
+        '(-Repair réinstalle psmux, -Force autorise la fermeture des sessions)'
+    if ($PSCmdlet.ShouldProcess('WinGet, PowerShell 7, fastfetch, fzf, zoxide et psmux', $action)) {
         Update-WinGetPrerequisite -Confirm:$false
         Invoke-ProfileWinGetPackageMaintenance -Name 'PowerShell' -Confirm:$false
         Invoke-ProfileWinGetPackageMaintenance -Name 'Fastfetch' -Confirm:$false
+        Invoke-ProfileWinGetPackageMaintenance -Name 'Fzf' -Confirm:$false
+        Invoke-ProfileWinGetPackageMaintenance -Name 'Zoxide' -Confirm:$false
         Invoke-ProfileWinGetPackageMaintenance -Name 'Psmux' -Force:$Force -Repair:$Repair -Confirm:$false
     }
 }
@@ -1315,10 +1355,6 @@ function Test-PowerShellProfile {
 @(
     'posh-git'
 
-    # Facultatif : activer seulement si la navigation 'z' est utile.
-    # Doit rester après posh-git car ZLocation modifie le prompt.
-    # 'ZLocation'
-
     # Attention : Terminal-Icons peut modifier le rendu et les couleurs de
     # Get-ChildItem, y compris celles définies via $PSStyle.FileInfo.
     # 'Terminal-Icons'
@@ -1557,8 +1593,69 @@ function Install-GitAlias {
 
 
 # =============================================================================
-# 10. Configuration locale facultative
+# 10. Configuration locale facultative et navigation
 # =============================================================================
+
+function Initialize-ProfileZoxide {
+    <#
+    .SYNOPSIS
+        Active z et zi après la configuration de l'invite, sans remplacer cd.
+    #>
+    [CmdletBinding()]
+    param()
+
+    $application = Get-Command -Name zoxide.exe -CommandType Application -ErrorAction Ignore |
+        Select-Object -First 1
+    if ($env:POWERSHELL_PROFILE_DEBUG -eq '1') {
+        if (-not $application) {
+            Write-Information 'zoxide absent. Exécutez Update-ZoxidePrerequisite.' -InformationAction Continue
+        }
+        if (-not (Get-Command -Name fzf.exe -CommandType Application -ErrorAction Ignore)) {
+            Write-Information 'fzf absent pour zi. Exécutez Update-FzfPrerequisite.' -InformationAction Continue
+        }
+    }
+    if (-not $application -or (Get-Variable -Name __zoxide_hooked -ValueOnly -ErrorAction Ignore)) { return }
+
+    # Le script généré rappelle zoxide par son nom et force les deux alias globaux.
+    $command = Get-Command -Name zoxide -ListImported -ErrorAction Ignore
+    if ($command.CommandType -ne 'Application' -or $command.Source -ne $application.Source) {
+        Write-Warning 'Initialisation de zoxide ignorée : la commande zoxide masque zoxide.exe.'
+        return
+    }
+    # Une seule énumération évite deux recherches infructueuses dans tout le PATH.
+    foreach ($candidate in Get-Command -Name 'z*' -ListImported -ErrorAction Ignore) {
+        $name = $candidate.Name
+        if ($candidate.CommandType -in 'Application', 'ExternalScript') {
+            $name = [IO.Path]::GetFileNameWithoutExtension($name)
+        }
+        if ($name -in 'z', 'zi') {
+            Write-Warning "Initialisation de zoxide ignorée : la commande '$name' existe déjà."
+            return
+        }
+    }
+
+    $previousExitCode = Get-Variable -Name LASTEXITCODE -Scope Global -ValueOnly -ErrorAction Ignore
+    try {
+        $PSNativeCommandUseErrorActionPreference = $false
+        $initialization = & $application.Source init powershell 2>$null | Out-String
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($initialization)) {
+            Write-Warning "Initialisation de zoxide impossible (code $LASTEXITCODE). Vérifiez zoxide init powershell."
+            return
+        }
+        . ([scriptblock]::Create($initialization))
+    }
+    catch {
+        $initializationError = $_
+        Write-Warning "Initialisation de zoxide impossible ($($initializationError.Exception.GetType().Name))."
+    }
+    finally {
+        if ($null -eq $previousExitCode) {
+            Remove-Variable -Name LASTEXITCODE -Scope Global -ErrorAction Ignore
+        }
+        else { Set-Variable -Name LASTEXITCODE -Scope Global -Value $previousExitCode }
+    }
+}
+
 
 # Ce fichier permet de séparer les réglages propres à une machine du profil
 # principal. Il peut être exclu d'un dépôt Git.
@@ -1574,6 +1671,8 @@ if (Test-Path -LiteralPath "$PSScriptRoot/Microsoft.PowerShell_profile.local.ps1
         )
     }
 }
+
+Initialize-ProfileZoxide
 
 # =============================================================================
 # 11. Diagnostic du temps de chargement

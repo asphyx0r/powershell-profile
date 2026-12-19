@@ -83,6 +83,8 @@ Use `pwsh -NoProfile` for automation.
 | `wg` | `winget` | `wg list` |
 | `pyt` | `python` | `pyt --version` |
 | `cdp` | `Set-ProjectLocation` | `cdp powershell-profile` |
+| `z` | Jump to a known directory with zoxide | `z powershell` |
+| `zi` | Choose a known directory with fzf | `zi` |
 
 The external commands must be available on your `PATH`. The `g` alias uses
 your existing Git configuration. For example, `g st` runs `git status -sb`
@@ -109,6 +111,55 @@ including one without a Git repository.
 An unconfigured or missing root, an unknown directory, a file, or a path
 such as `..` or `parent\child` raises an error and leaves the current
 directory unchanged. The command never creates directories.
+
+### Find visited directories with zoxide
+
+The interactive profile loads [zoxide](https://github.com/ajeetdsouza/zoxide)
+when `zoxide.exe` is on your `PATH`. This includes new PowerShell panes in
+PSMux. The profile keeps `cd` bound to `Set-Location`. Changes made with
+`cd`, `up` and `cdp` are learned when the prompt returns.
+
+Using the project from the previous example, run each command separately.
+
+```powershell
+cdp powershell-profile
+up
+z powershell
+zi
+```
+
+If that project is the only matching entry, `z powershell` returns to it.
+`zi` opens a picker. Press Enter to select a directory or Esc to cancel.
+The picker requires [fzf](https://github.com/junegunn/fzf) 0.51.0 or later.
+Without fzf, `z` still works.
+
+The profile never installs either tool at startup. To preview maintenance
+in PowerShell 7.6 on Windows, run the commands below. Omit `-WhatIf` on
+the command for the tool you need and review the confirmation. Each
+command prepares the WinGet module and repairs WinGet before installing
+or updating its own package.
+
+```powershell
+Update-ZoxidePrerequisite -WhatIf
+Update-FzfPrerequisite -WhatIf
+```
+
+Open a new console and check `Get-Command zoxide, fzf, z, zi`. An existing
+PSMux server may still have the old `PATH`. Missing tools are silent at
+startup. Set `$env:POWERSHELL_PROFILE_DEBUG = '1'` before loading the
+profile for diagnostics. A conflicting command or failed initialization
+produces a warning and lets startup continue.
+
+`Update-PowerShellPrerequisites` also covers both packages. Run it outside
+PSMux. It also maintains PowerShell, fastfetch and PSMux, may stop PSMux
+sessions with consent, and does not undo earlier updates on failure.
+
+Zoxide stores visited paths locally. Before using
+[zoxide 0.11.0](https://github.com/ajeetdsouza/zoxide/releases/tag/v0.11.0),
+back up any old `db.zo` in the zoxide data directory. Migration writes
+plain text to `db.txt` and removes the old file. To revert the profile,
+open `pwsh -NoProfile` and restore the installer backups for the files
+it replaced. This leaves installed packages and navigation data in place.
 
 ### Back up a file with bkp
 

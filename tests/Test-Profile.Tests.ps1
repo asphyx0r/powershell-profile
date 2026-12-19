@@ -317,6 +317,8 @@ Describe 'Points d''entrée de maintenance' {
         Update-WinGetPrerequisite -WhatIf
         Update-PowerShellPrerequisite -WhatIf
         Update-FastfetchPrerequisite -WhatIf
+        Update-FzfPrerequisite -WhatIf
+        Update-ZoxidePrerequisite -WhatIf
         Update-PsmuxPrerequisite -WhatIf -Force -Repair
         Update-PowerShellPrerequisites -WhatIf -Force -Repair
         Invoke-ProfileWinGetPackageMaintenance -Name PowerShell -WhatIf
@@ -324,6 +326,60 @@ Describe 'Points d''entrée de maintenance' {
         Should -Invoke Invoke-ProfileWinGetCommand -Times 0 -Exactly
         Should -Invoke Get-ProfileWinGetInstalledPackage -Times 0 -Exactly
         Should -Invoke Get-ProfileWinGetAvailableVersion -Times 0 -Exactly
+    }
+
+    It 'prépare WinGet une fois et réserve Force et Repair à psmux' {
+        Mock Update-WinGetPrerequisite { }
+        Mock Invoke-ProfileWinGetPackageMaintenance {
+            if ($Name -ne 'Psmux' -and ($Force -or $Repair)) { throw "Option inattendue pour $Name" }
+            $Name
+        }
+        Update-PowerShellPrerequisites -Force -Repair -Confirm:$false |
+            Should -Be @('PowerShell', 'Fastfetch', 'Fzf', 'Zoxide', 'Psmux')
+        Should -Invoke Update-WinGetPrerequisite -Times 1 -Exactly
+        Should -Invoke Invoke-ProfileWinGetPackageMaintenance -Times 1 -Exactly -ParameterFilter {
+            $Name -eq 'Psmux' -and $Force -and $Repair
+        }
+    }
+
+    Context 'maintenance de <Tool>' -ForEach @(
+        @{ Tool = 'Zoxide'; Id = 'ajeetdsouza.zoxide' }
+        @{ Tool = 'Fzf'; Id = 'junegunn.fzf' }
+    ) {
+        BeforeEach {
+            Mock Update-WinGetPrerequisite { }
+            $script:ExpectedId = $Id
+            $script:Package = $null
+            Mock Get-ProfileWinGetInstalledPackage {
+                if ($PackageId -cne $script:ExpectedId) { throw "Identifiant inattendu $PackageId" }
+                $script:Package
+            }
+        }
+
+        It 'installe uniquement le paquet demandé puis respecte une version à jour' {
+            Mock Invoke-ProfileWinGetCommand { 0 }
+            & "Update-${Tool}Prerequisite" -Confirm:$false
+            Should -Invoke Update-WinGetPrerequisite -Times 1 -Exactly
+            Should -Invoke Invoke-ProfileWinGetCommand -Times 1 -Exactly -ParameterFilter {
+                $ArgumentList[0] -eq 'install' -and $ArgumentList[2] -ceq $script:ExpectedId -and
+                $ArgumentList -contains '--exact' -and $ArgumentList -notcontains '--force'
+            }
+            $script:Package = [pscustomobject]@{ IsUpdateAvailable = $false; InstalledVersion = '1.0' }
+            Invoke-ProfileWinGetPackageMaintenance -Name $Tool -Confirm:$false
+            Should -Invoke Invoke-ProfileWinGetCommand -Times 1 -Exactly
+        }
+
+        It 'respecte les épinglages et signale les échecs et annulations' {
+            $script:Package = [pscustomobject]@{ IsUpdateAvailable = $true }
+            Mock Invoke-ProfileWinGetCommand { 17 }
+            { Invoke-ProfileWinGetPackageMaintenance -Name $Tool -Confirm:$false } | Should -Throw '*code 17*'
+            Should -Invoke Invoke-ProfileWinGetCommand -Times 1 -Exactly -ParameterFilter {
+                $ArgumentList[0] -eq 'upgrade' -and $ArgumentList[2] -ceq $script:ExpectedId -and
+                $ArgumentList -notcontains '--include-pinned'
+            }
+            Mock Invoke-ProfileWinGetCommand { $null }
+            { Invoke-ProfileWinGetPackageMaintenance -Name $Tool -Confirm:$false } | Should -Throw '*annul*'
+        }
     }
 
     It 'ne commence pas la maintenance globale depuis psmux' {
@@ -860,7 +916,18 @@ Describe 'Démarrage du profil interactif complet' {
             function Initialize-FixtureEncoding { }
             function Get-FixtureCommand {
                 [CmdletBinding()]
-                param([string] $Name, [string] $CommandType)
+                param([string] $Name, [string] $CommandType, [switch] $ListImported)
+                if ($Name -eq 'z*') {
+                    Microsoft.PowerShell.Core\Get-Command -Name 'z*' -CommandType Alias, Function -ListImported
+                    if ($fixtureExecutable) { [pscustomobject]@{ CommandType = 'Application'; Name = 'zi.exe' } }
+                    return
+                }
+                if ($Name -in 'zoxide.exe', 'zoxide', 'fzf.exe') {
+                    if ($Name -ne 'fzf.exe' -and $fixtureZoxide) {
+                        [pscustomobject]@{ CommandType = 'Application'; Source = $fixtureZoxide }
+                    }
+                    return
+                }
                 if ($Name -eq 'psmux') {
                     $muxQueries.Add($Name)
                     if (-not $missingPsmux) { [pscustomobject]@{ CommandType = 'Application' } }
@@ -894,6 +961,63 @@ Describe 'Démarrage du profil interactif complet' {
         foreach ($name in $savedEnvironment.Keys) {
             [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name])
         }
+    }
+
+    It 'active zoxide une fois après le profil local et conserve cd et le code de sortie' {
+        $env:PSMUX_ACTIVE = '1'
+        Set-Content -LiteralPath $script:FixtureLocalProfile -Value 'function prompt { "local" }'
+        $null = $shell.AddScript({
+            Set-Variable -Name LASTEXITCODE -Value 42 -Scope Global
+            $counts = @{ Starts = 0 }
+            Set-Variable -Name fixtureZoxide -Value {
+                $counts.Starts++
+                if ("$args" -ne 'init powershell' -or (prompt) -ne 'local') { throw 'Initialisation invalide' }
+                Set-Variable -Name LASTEXITCODE -Value 0 -Scope Global
+                'Set-Alias -Name z -Value __zoxide_z -Scope Global'
+                'Set-Alias -Name zi -Value __zoxide_zi -Scope Global'
+                '$global:__zoxide_hooked = 1'
+            }
+            . $fixtureProfile
+            . Import-PowerShellProfile -Path $fixtureProfile
+            $counts.Starts
+            (Get-Alias -Name cd).Definition
+            (Get-Alias -Name z).Definition
+            (Get-Alias -Name zi).Definition
+            $LASTEXITCODE
+        })
+        @($shell.Invoke()) | Should -Be @(1, 'Set-Location', '__zoxide_z', '__zoxide_zi', 42)
+        $shell.Streams.Warning | Should -BeNullOrEmpty
+        $shell.Streams.Error | Should -BeNullOrEmpty
+    }
+
+    It 'isole un échec zoxide (<Case>) sans écraser les commandes existantes' -ForEach @(
+        @{ Case = 'code'; Code = 3; Output = 'Set-Alias -Name z -Value Get-Date -Scope Global' }
+        @{ Case = 'vide'; Code = 0; Output = ' ' }
+        @{ Case = 'syntaxe'; Code = 0; Output = 'function privé {' }
+        @{ Case = 'conflit'; Code = 0; Output = 'Set-Alias -Name z -Value Get-Date -Scope Global -Force' }
+        @{ Case = 'exécutable'; Code = 0; Output = 'Set-Alias -Name z -Value Get-Date -Scope Global' }
+    ) {
+        $shell.Runspace.SessionStateProxy.SetVariable('fixtureExecutable', ($Case -eq 'exécutable'))
+        $shell.Runspace.SessionStateProxy.SetVariable('fixtureCode', $Code)
+        $shell.Runspace.SessionStateProxy.SetVariable('fixtureOutput', $Output)
+        $null = $shell.AddScript({
+            param($caseName)
+            if ($caseName -eq 'conflit') { Set-Alias -Name z -Value Get-Location }
+            Set-Variable -Name fixtureZoxide -Value {
+                Set-Variable -Name LASTEXITCODE -Value $fixtureCode -Scope Global
+                $fixtureOutput
+            }
+            . $fixtureProfile
+            (Get-Alias -Name cd).Definition
+            if (Test-Path -LiteralPath Alias:\z) { (Get-Alias -Name z).Definition }
+        }).AddArgument($Case)
+        $expected = @('Set-Location')
+        if ($Case -eq 'conflit') { $expected += 'Get-Location' }
+        @($shell.Invoke()) | Should -Be $expected
+        $shell.Streams.Warning | Should -HaveCount 1
+        $shell.Streams.Warning[0].Message | Should -Match 'zoxide'
+        $shell.Streams.Warning[0].Message | Should -Not -Match 'privé'
+        $shell.Streams.Error | Should -BeNullOrEmpty
     }
 
     It 'charge et recharge les six raccourcis interactifs' {
@@ -1129,12 +1253,14 @@ exit $kebStatus
         $shell.Streams.Error | Should -BeNullOrEmpty
     }
 
-    It 'affiche uniquement la durée en mode debug dans psmux' {
+    It 'indique les dépendances absentes et la durée en mode debug dans psmux' {
         $env:PSMUX_ACTIVE = '1'
         $env:POWERSHELL_PROFILE_DEBUG = '1'
         $null = $shell.AddScript({ . $fixtureProfile }).Invoke()
-        $shell.Streams.Information | Should -HaveCount 1
-        $shell.Streams.Information[0].MessageData | Should -Match '^Profil PowerShell chargé en .+ ms\.$'
+        $messages = @($shell.Streams.Information | ForEach-Object MessageData)
+        $messages -join ' ' | Should -Match 'Update-ZoxidePrerequisite'
+        $messages -join ' ' | Should -Match 'Update-FzfPrerequisite'
+        $messages[-1] | Should -Match '^Profil PowerShell chargé en .+ ms\.$'
         $shell.Streams.Error | Should -BeNullOrEmpty
     }
 

@@ -27,6 +27,7 @@ function Test-ObservedInteractiveSession {
 }
 
 function Invoke-StartupProbe { $observation.Started = $true }
+function Invoke-NavigationProbe { $observation.Navigation = $true }
 function Invoke-EmptyFixture { }
 
 $ErrorActionPreference = 'Stop'
@@ -37,6 +38,7 @@ Set-Alias -Name $GuardName -Value Test-ObservedInteractiveSession
 Set-Alias -Name Start-PsmuxWorkspace -Value Invoke-StartupProbe
 Set-Alias -Name Invoke-PsmuxInitialization -Value Invoke-StartupProbe
 Set-Alias -Name Initialize-ProfileEncoding -Value Invoke-EmptyFixture
+Set-Alias -Name Initialize-ProfileZoxide -Value Invoke-NavigationProbe
 Set-Alias -Name Get-Module -Value Invoke-EmptyFixture
 
 foreach ($case in @(
@@ -58,9 +60,12 @@ foreach ($case in @(
         'pwsh'
         if ($case.Args) { $case.Args }
     )
-    $observation = @{ Decision = $null; Started = $false }
+    $observation = @{ Decision = $null; Started = $false; Navigation = $false }
     & $Path 6>$null
     $expected = [bool] $case.Expected
+    if ($GuardName -eq 'Test-ProfileInteractiveSession' -and $observation.Navigation -ne $expected) {
+        throw "Initialisation zoxide inattendue pour le cas '$($case.Name)' (attendu $expected)."
+    }
     if ($observation.Decision -ne $expected -or $observation.Started -ne $expected) {
         throw ("{0} ({1}) : attendu={2}, décision={3}, démarrage={4}." -f
             $GuardName, $case.Name, $expected, $observation.Decision, $observation.Started)
