@@ -697,6 +697,89 @@ Describe 'Installation des alias Git' {
     }
 }
 
+Describe 'Backup-File' {
+    BeforeEach {
+        $directory = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $directory
+        $source = Join-Path -Path $directory -ChildPath '.bashrc'
+        $script:BackupPath = "$source.2026-11-06.11-58-01.backup"
+        [IO.File]::WriteAllBytes($source, [byte[]]@(0, 10, 128, 255))
+        Mock Get-Date { [datetime]::new(2026, 11, 6, 11, 58, 1) }
+        Mock Read-Host { throw 'Confirmation inattendue' }
+    }
+
+    It 'copie les octets sans modifier la source et renvoie le seul chemin absolu' {
+        $original = (Get-FileHash -LiteralPath $source).Hash
+        Push-Location -LiteralPath $directory
+        try {
+            $result = Backup-File -LiteralPath '.bashrc'
+        }
+        finally { Pop-Location }
+
+        $result | Should -BeOfType [string]
+        $result | Should -Be $script:BackupPath
+        [IO.Path]::GetFileName($result) | Should -BeExactly '.bashrc.2026-11-06.11-58-01.backup'
+        (Get-FileHash -LiteralPath $script:BackupPath).Hash | Should -BeExactly $original
+        (Get-FileHash -LiteralPath $source).Hash | Should -BeExactly $original
+        Should -Invoke Read-Host -Times 0 -Exactly
+    }
+
+    It 'conserve les espaces, les crochets et les extensions du nom' {
+        $path = Join-Path -Path $directory -ChildPath 'archive [1].tar.gz'
+        [IO.File]::WriteAllText($path, 'contenu')
+        Backup-File -LiteralPath $path | Should -BeExactly "$path.2026-11-06.11-58-01.backup"
+        [IO.File]::ReadAllText("$path.2026-11-06.11-58-01.backup") | Should -BeExactly 'contenu'
+    }
+
+    It 'remplace la copie uniquement après Y majuscule' {
+        [IO.File]::WriteAllText($script:BackupPath, 'ancienne')
+        Mock Read-Host { 'Y' }
+        Backup-File -LiteralPath $source | Should -BeExactly $script:BackupPath
+        Should -Invoke Read-Host -Times 1 -Exactly -ParameterFilter { $Prompt.Contains($script:BackupPath) }
+        $original = (Get-FileHash -LiteralPath $source).Hash
+        (Get-FileHash -LiteralPath $script:BackupPath).Hash | Should -BeExactly $original
+    }
+
+    It 'conserve la copie sans renvoyer de chemin pour la réponse "<Answer>"' -ForEach @(
+        @{ Answer = 'y' }
+        @{ Answer = '' }
+        @{ Answer = 'N' }
+        @{ Answer = 'Yes' }
+        @{ Answer = 'Y ' }
+        @{ Answer = "Y$([char]0x200B)" }
+    ) {
+        [IO.File]::WriteAllText($script:BackupPath, 'ancienne')
+        Mock Read-Host { $Answer }
+        Backup-File -LiteralPath $source | Should -BeNullOrEmpty
+        Should -Invoke Read-Host -Times 1 -Exactly
+        [IO.File]::ReadAllText($script:BackupPath) | Should -BeExactly 'ancienne'
+    }
+
+    It 'conserve la copie si la console ne permet pas de répondre' {
+        [IO.File]::WriteAllText($script:BackupPath, 'ancienne')
+        Backup-File -LiteralPath $source | Should -BeNullOrEmpty
+        Should -Invoke Read-Host -Times 1 -Exactly
+        [IO.File]::ReadAllText($script:BackupPath) | Should -BeExactly 'ancienne'
+    }
+
+    It 'refuse un chemin absent et un répertoire' {
+        { Backup-File -LiteralPath "$source.inexistant" } | Should -Throw
+        { Backup-File -LiteralPath $directory } | Should -Throw '*fichier*'
+        Should -Invoke Read-Host -Times 0 -Exactly
+    }
+
+    It 'ne dépose rien dans un dossier portant le nom de la sauvegarde' {
+        $null = New-Item -ItemType Directory -Path $script:BackupPath
+        { Backup-File -LiteralPath $source } | Should -Throw
+        Get-ChildItem -LiteralPath $script:BackupPath -Force | Should -BeNullOrEmpty
+    }
+
+    It 'respecte WhatIf sans créer la copie' {
+        Backup-File -LiteralPath $source -WhatIf | Should -BeNullOrEmpty
+        Test-Path -LiteralPath $script:BackupPath | Should -BeFalse
+    }
+}
+
 Describe 'Démarrage du profil interactif complet' {
     BeforeEach {
         $caseDirectory = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
@@ -761,6 +844,23 @@ Describe 'Démarrage du profil interactif complet' {
         foreach ($name in $savedEnvironment.Keys) {
             [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name])
         }
+    }
+
+    It 'charge et recharge bkp et accepte un chemin positionnel' {
+        $null = $shell.AddScript({
+            . $fixtureProfile
+            (Get-Alias -Name bkp).Definition
+            Remove-Alias -Name bkp
+            . Import-PowerShellProfile -Path $fixtureProfile
+            (Get-Alias -Name bkp).Definition
+            bkp $fixtureProfile
+        })
+        $result = @($shell.Invoke())
+        $shell.Streams.Error | Should -BeNullOrEmpty
+        $result.Count | Should -Be 3
+        $result[0..1] | Should -Be @('Backup-File', 'Backup-File')
+        $expectedHash = (Get-FileHash -LiteralPath $fixtureProfile).Hash
+        (Get-FileHash -LiteralPath $result[2]).Hash | Should -BeExactly $expectedHash
     }
 
     Context 'Alias kb' {

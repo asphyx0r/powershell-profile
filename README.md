@@ -73,6 +73,23 @@ For an installation made with `--target All`, reload that profile explicitly.
 
 Use `pwsh -NoProfile` for automation.
 
+### Back up a file with bkp
+
+Use `bkp` (an alias for `Backup-File`) with a single file path. Quote paths
+that contain spaces. The command treats brackets and other wildcard
+characters literally.
+
+```powershell
+bkp ~/.bashrc
+```
+
+For example, at 11:58:01 local time on November 6, 2026, this creates
+`~/.bashrc.2026-11-06.11-58-01.backup` beside the original and returns the
+absolute path of the copy as a string. The original stays unchanged.
+
+If the backup already exists, enter uppercase `Y` to replace it. Any other
+response, including `y` or Enter, keeps the existing backup and returns no path.
+
 ### Rename files and directories with kb
 
 The `kb` alias requires `keb` on your `PATH`. Check the current directory and

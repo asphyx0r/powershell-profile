@@ -1392,6 +1392,52 @@ function Start-PsmuxWorkspace {
 # 9. Alias
 # =============================================================================
 
+function Backup-File {
+    <#
+    .SYNOPSIS
+        Crée une sauvegarde horodatée à côté du fichier original.
+    .DESCRIPTION
+        Ajoute la date et l'heure locales au nom complet du fichier. Si la copie
+        existe déjà, seul Y majuscule autorise son remplacement.
+    .PARAMETER LiteralPath
+        Chemin du fichier à copier, sans interprétation des caractères génériques.
+    .OUTPUTS
+        System.String. Chemin absolu de la copie en cas de succès.
+    .EXAMPLE
+        bkp ~/.bashrc
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory, Position = 0)]
+        [ValidateNotNullOrEmpty()]
+        [string] $LiteralPath
+    )
+
+    $source = Get-Item -LiteralPath $LiteralPath -Force -ErrorAction Stop
+    if ($source -isnot [IO.FileInfo]) {
+        throw "Le chemin doit désigner un fichier : $LiteralPath"
+    }
+
+    $timestamp = (Get-Date).ToString('yyyy-MM-dd.HH-mm-ss', [cultureinfo]::InvariantCulture)
+    $destination = "$($source.FullName).$timestamp.backup"
+    if (-not $PSCmdlet.ShouldProcess($destination, 'Créer une sauvegarde')) { return }
+
+    $overwrite = [IO.File]::Exists($destination)
+    if ($overwrite) {
+        try {
+            $prompt = "Remplacer la sauvegarde « $destination » ? Saisir Y pour confirmer"
+            $response = Read-Host -Prompt $prompt -ErrorAction Stop
+        }
+        catch { return }
+        if (-not [string]::Equals($response, 'Y', [StringComparison]::Ordinal)) { return }
+    }
+
+    $source.CopyTo($destination, $overwrite).FullName
+}
+
+Set-Alias -Name bkp -Value Backup-File
+
 function Invoke-KebCurrentDirectory {
     <#
     .SYNOPSIS
