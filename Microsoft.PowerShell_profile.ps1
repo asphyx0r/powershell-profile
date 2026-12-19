@@ -1392,6 +1392,31 @@ function Start-PsmuxWorkspace {
 # 9. Alias
 # =============================================================================
 
+function Invoke-KebCurrentDirectory {
+    <#
+    .SYNOPSIS
+        Renomme récursivement les fichiers et dossiers du répertoire courant avec keb.
+    .DESCRIPTION
+        Utiliser kb -n pour prévisualiser les changements. Sans argument, kb les
+        applique immédiatement, sans confirmation ni possibilité d'annulation.
+    .EXAMPLE
+        kb -n
+    .EXAMPLE
+        kb
+    #>
+    if ($args.Count -eq 0) {
+        keb -r -d --ascii .
+    }
+    elseif ($args.Count -eq 1 -and $args[0] -is [string] -and $args[0] -ceq '-n') {
+        keb -n -r -d --ascii .
+    }
+    else {
+        throw 'Utilisation : kb (renommage) ou kb -n (simulation).'
+    }
+}
+
+Set-Alias -Name kb -Value Invoke-KebCurrentDirectory
+
 function Install-GitAlias {
     <#
     .SYNOPSIS

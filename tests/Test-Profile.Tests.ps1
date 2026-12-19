@@ -581,6 +581,7 @@ Describe 'Chargement isolé et non-régression' {
                         ErrorPreferenceUnchanged = ($ErrorActionPreference -eq $beforeErrorPreference)
                         ToolsLoaded = @(Get-Module Pester, PSScriptAnalyzer, 'posh-git', PSReadLine).Count
                         CodexCommandPresent = (Test-Path -LiteralPath Function:\psmux-codex)
+                        KebAliasPresent = (Test-Path -LiteralPath Alias:\kb)
                         ProfileVersionPresent = ($null -ne $ExecutionContext.SessionState.PSVariable.Get('PowerShellProfileVersion'))
                         GuardFunctionPresent = (Test-Path -LiteralPath Function:\Test-ProfileInteractiveSession)
                         ShellAdminCommandPresent = (Test-Path -LiteralPath Function:\Get-ShellAdminStatus)
@@ -612,6 +613,7 @@ Describe 'Chargement isolé et non-régression' {
             $result[0].ToolsLoaded | Should -Be 0
             $result[0].ErrorPreferenceUnchanged | Should -BeTrue
             $result[0].CodexCommandPresent | Should -BeFalse
+            $result[0].KebAliasPresent | Should -BeFalse
             $result[0].ProfileVersionPresent | Should -BeFalse
             $result[0].GuardFunctionPresent | Should -BeFalse
             $result[0].ShellAdminCommandPresent | Should -BeFalse
@@ -758,6 +760,87 @@ Describe 'Démarrage du profil interactif complet' {
         $shell.Dispose()
         foreach ($name in $savedEnvironment.Keys) {
             [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name])
+        }
+    }
+
+    Context 'Alias kb' {
+        BeforeEach {
+            $stub = Join-Path $caseDirectory 'keb.ps1'
+            Set-Content -LiteralPath $stub -Value @'
+$kebCalls.Add([pscustomobject]@{ Arguments = $args; Directory = $PWD.Path })
+'sortie keb'
+exit $kebStatus
+'@
+            $shell.Runspace.SessionStateProxy.SetVariable('kebCalls', [Collections.Generic.List[object]]::new())
+            $null = $shell.AddScript({
+                param($stub)
+                Set-Alias -Name keb -Value $stub
+                . $fixtureProfile
+            }).AddArgument($stub).Invoke()
+            $shell.Commands.Clear()
+        }
+
+        It 'enregistre et recharge kb sans lancer keb' {
+            $null = $shell.AddScript({
+                (Get-Alias -Name kb).Definition
+                . Import-PowerShellProfile -Path $fixtureProfile
+                (Get-Alias -Name kb).Definition
+                $kebCalls.Count
+            })
+            @($shell.Invoke()) | Should -Be @('Invoke-KebCurrentDirectory', 'Invoke-KebCurrentDirectory', 0)
+            $shell.Streams.Error | Should -BeNullOrEmpty
+        }
+
+        It 'transmet les arguments exacts depuis le dossier courant et conserve le code <Status>' -ForEach @(
+            @{ Status = 0; Preview = $false }
+            @{ Status = 1; Preview = $false }
+            @{ Status = 2; Preview = $true }
+        ) {
+            $shell.Runspace.SessionStateProxy.SetVariable('kebStatus', $Status)
+            $null = $shell.AddScript({
+                param($directory, $preview)
+                Set-Location -LiteralPath $directory
+                if ($preview) { kb -n } else { kb }
+                $LASTEXITCODE
+                $kebCalls.Count
+                $kebCalls[0]
+            }).AddArgument($caseDirectory).AddArgument($Preview)
+            $result = @($shell.Invoke())
+            $shell.Streams.Error | Should -BeNullOrEmpty
+            $result[0] | Should -BeExactly 'sortie keb'
+            $result[1] | Should -Be $Status
+            $result[2] | Should -Be 1
+            $result[3].Directory | Should -Be $caseDirectory
+            $expected = if ($Preview) { @('-n', '-r', '-d', '--ascii', '.') } else { @('-r', '-d', '--ascii', '.') }
+            $result[3].Arguments | Should -BeExactly $expected
+        }
+
+        It 'refuse <Call> sans lancer keb' -ForEach @(
+            @{ Call = { kb chemin } }
+            @{ Call = { kb --force } }
+            @{ Call = { kb --dry-run } }
+            @{ Call = { kb -n -n } }
+            @{ Call = { kb -n chemin } }
+            @{ Call = { kb -n:$false } }
+            @{ Call = { kb -Verbose } }
+            @{ Call = { kb -N } }
+        ) {
+            $null = $shell.AddScript($Call.ToString())
+            { $shell.Invoke() } | Should -Throw '*kb*kb -n*'
+            $shell.Runspace.SessionStateProxy.GetVariable('kebCalls').Count | Should -Be 0
+        }
+
+        It 'se recharge sans keb et signale son absence uniquement à l''appel' {
+            $savedEnvironment['PATH'] = $env:PATH
+            $env:PATH = ''
+            $null = $shell.AddScript({
+                Remove-Alias -Name keb
+                . Import-PowerShellProfile -Path $fixtureProfile
+                try { kb -n }
+                catch [System.Management.Automation.CommandNotFoundException] { $_.Exception.CommandName }
+            })
+            @($shell.Invoke()) | Should -Be @('keb')
+            $shell.Streams.Error | Should -BeNullOrEmpty
         }
     }
 

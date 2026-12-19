@@ -73,6 +73,22 @@ For an installation made with `--target All`, reload that profile explicitly.
 
 Use `pwsh -NoProfile` for automation.
 
+### Rename files and directories with kb
+
+The `kb` alias requires `keb` on your `PATH`. Check the current directory and
+preview the changes first.
+
+```powershell
+Get-Location
+kb -n
+```
+
+`kb -n` runs `keb -n -r -d --ascii .` without changing any names.
+**Running `kb` immediately renames files and directories recursively** using
+`keb -r -d --ascii .`. It converts names to ASCII kebab case without prompting
+and has no built-in undo. Each call uses the current directory. The alias
+rejects all other arguments before starting `keb`.
+
 ### Optional PSMux workspace
 
 To customize the workspace, edit `Microsoft.PowerShell_profile.local.ps1`
