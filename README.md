@@ -73,6 +73,43 @@ For an installation made with `--target All`, reload that profile explicitly.
 
 Use `pwsh -NoProfile` for automation.
 
+### Interactive shortcuts
+
+| Shortcut | Command | Example |
+| --- | --- | --- |
+| `g` | `git` | `g status -sb` |
+| `up` | `cd..` | `up` moves to the parent directory. |
+| `cx` | `codex` | `cx --version` |
+| `wg` | `winget` | `wg list` |
+| `pyt` | `python` | `pyt --version` |
+| `cdp` | `Set-ProjectLocation` | `cdp powershell-profile` |
+
+The external commands must be available on your `PATH`. The `g` alias uses
+your existing Git configuration. For example, `g st` runs `git status -sb`
+if you have configured the `st` alias provided by `Install-GitAlias`.
+
+### Change projects with cdp
+
+From any directory, run `cdp` to go to the root configured by
+`$PsmuxWorkspace.CodexWorkspacePath` in the
+[local settings](#optional-psmux-workspace). PSMux does not need to be running.
+Pass one direct subdirectory name to go there instead. This example assumes
+that `C:\Example\Workspaces` is the root and contains `powershell-profile`.
+
+```powershell
+cdp powershell-profile
+cdp
+```
+
+The first command opens `C:\Example\Workspaces\powershell-profile`.
+The second returns to `C:\Example\Workspaces`. Quote names with spaces.
+Brackets are treated literally. Any existing direct subdirectory works,
+including one without a Git repository.
+
+An unconfigured or missing root, an unknown directory, a file, or a path
+such as `..` or `parent\child` raises an error and leaves the current
+directory unchanged. The command never creates directories.
+
 ### Back up a file with bkp
 
 Use `bkp` (an alias for `Backup-File`) with a single file path. Quote paths

@@ -1392,6 +1392,47 @@ function Start-PsmuxWorkspace {
 # 9. Alias
 # =============================================================================
 
+Set-Alias -Name g -Value git
+Set-Alias -Name up -Value cd..
+Set-Alias -Name cx -Value codex
+Set-Alias -Name wg -Value winget
+Set-Alias -Name pyt -Value python
+
+function Set-ProjectLocation {
+    <#
+    .SYNOPSIS
+        Rejoint la racine des projets du profil local ou un de ses sous-dossiers directs.
+    .PARAMETER Name
+        Nom littéral du dossier à ouvrir sous CodexWorkspacePath. Sans nom, ouvre la racine.
+    .EXAMPLE
+        cdp
+    .EXAMPLE
+        cdp powershell-profile
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Position = 0)]
+        [ValidateNotNullOrEmpty()]
+        [string] $Name
+    )
+
+    $destination = [string] $PsmuxWorkspace.CodexWorkspacePath
+    if (-not [IO.Path]::IsPathFullyQualified($destination)) {
+        throw 'Définissez un chemin absolu pour CodexWorkspacePath dans le profil local.'
+    }
+    if ($PSBoundParameters.ContainsKey('Name')) {
+        if ($Name.TrimEnd() -in '', '.', '..' -or $Name -match '[\\/:]') {
+            throw 'Indiquez un nom de projet sans chemin, comme dans « cdp powershell-profile ».'
+        }
+        $destination = [IO.Path]::Combine($destination, $Name)
+    }
+    if ($PSCmdlet.ShouldProcess($destination, 'Changer de répertoire')) {
+        Set-Location -LiteralPath $destination -ErrorAction Stop
+    }
+}
+
+Set-Alias -Name cdp -Value Set-ProjectLocation
+
 function Backup-File {
     <#
     .SYNOPSIS

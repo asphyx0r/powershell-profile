@@ -582,6 +582,7 @@ Describe 'Chargement isolé et non-régression' {
                         ToolsLoaded = @(Get-Module Pester, PSScriptAnalyzer, 'posh-git', PSReadLine).Count
                         CodexCommandPresent = (Test-Path -LiteralPath Function:\psmux-codex)
                         KebAliasPresent = (Test-Path -LiteralPath Alias:\kb)
+                        ProjectAliasPresent = (Test-Path -LiteralPath Alias:\cdp)
                         ProfileVersionPresent = ($null -ne $ExecutionContext.SessionState.PSVariable.Get('PowerShellProfileVersion'))
                         GuardFunctionPresent = (Test-Path -LiteralPath Function:\Test-ProfileInteractiveSession)
                         ShellAdminCommandPresent = (Test-Path -LiteralPath Function:\Get-ShellAdminStatus)
@@ -614,6 +615,7 @@ Describe 'Chargement isolé et non-régression' {
             $result[0].ErrorPreferenceUnchanged | Should -BeTrue
             $result[0].CodexCommandPresent | Should -BeFalse
             $result[0].KebAliasPresent | Should -BeFalse
+            $result[0].ProjectAliasPresent | Should -BeFalse
             $result[0].ProfileVersionPresent | Should -BeFalse
             $result[0].GuardFunctionPresent | Should -BeFalse
             $result[0].ShellAdminCommandPresent | Should -BeFalse
@@ -694,6 +696,54 @@ Describe 'Installation des alias Git' {
         Set-Content -LiteralPath "$env:GIT_CONFIG_GLOBAL.lock" -Value ''
         { Install-GitAlias 2>$null } | Should -Throw '*écriture*'
         $env:GIT_CONFIG_GLOBAL | Should -Not -Exist
+    }
+}
+
+Describe 'Set-ProjectLocation' {
+    BeforeEach {
+        $root = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $PsmuxWorkspace = @{ CodexWorkspacePath = $root }
+        $null = New-Item -ItemType Directory -Path $PsmuxWorkspace.CodexWorkspacePath
+        Push-Location -LiteralPath $TestDrive
+    }
+
+    AfterEach { Pop-Location }
+
+    It 'refuse la destination "<Name>" sans changer de dossier' -ForEach @(
+        @{ Name = '.' }
+        @{ Name = '..' }
+        @{ Name = '.. ' }
+        @{ Name = ' ' }
+        @{ Name = 'parent/enfant' }
+        @{ Name = 'parent\enfant' }
+        @{ Name = 'C:\autre' }
+        @{ Name = 'C:autre' }
+    ) {
+        { Set-ProjectLocation -Name $Name } | Should -Throw '*nom de projet*'
+        $PWD.Path | Should -Be $TestDrive
+    }
+
+    It 'refuse un fichier ou un projet absent sans créer de dossier' {
+        $null = New-Item -ItemType File -Path (Join-Path -Path $root -ChildPath 'fichier')
+        { Set-ProjectLocation -Name 'fichier' } | Should -Throw '*fichier*'
+        { Set-ProjectLocation -Name 'absent' } | Should -Throw '*absent*'
+        Test-Path -LiteralPath (Join-Path -Path $root -ChildPath 'absent') | Should -BeFalse
+        $PWD.Path | Should -Be $TestDrive
+    }
+
+    It 'conserve le dossier courant si la racine est absente ou non configurée' {
+        $PsmuxWorkspace.CodexWorkspacePath = Join-Path -Path $root -ChildPath 'absente'
+        { Set-ProjectLocation } | Should -Throw '*absente*'
+        $PsmuxWorkspace.CodexWorkspacePath = '.'
+        { Set-ProjectLocation } | Should -Throw '*CodexWorkspacePath*'
+        $PsmuxWorkspace = $null
+        { Set-ProjectLocation } | Should -Throw '*CodexWorkspacePath*'
+        $PWD.Path | Should -Be $TestDrive
+    }
+
+    It 'respecte WhatIf sans changer de dossier' {
+        Set-ProjectLocation -WhatIf
+        $PWD.Path | Should -Be $TestDrive
     }
 }
 
@@ -844,6 +894,44 @@ Describe 'Démarrage du profil interactif complet' {
         foreach ($name in $savedEnvironment.Keys) {
             [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name])
         }
+    }
+
+    It 'charge et recharge les six raccourcis interactifs' {
+        $null = $shell.AddScript({
+            $names = 'g', 'up', 'cx', 'wg', 'pyt', 'cdp'
+            . $fixtureProfile
+            foreach ($name in $names) {
+                (Get-Alias -Name $name).Definition
+                Remove-Alias -Name $name
+            }
+            . Import-PowerShellProfile -Path $fixtureProfile
+            foreach ($name in $names) { (Get-Alias -Name $name).Definition }
+        })
+        $targets = 'git', 'cd..', 'codex', 'winget', 'python', 'Set-ProjectLocation'
+        @($shell.Invoke()) | Should -BeExactly ($targets + $targets)
+        $shell.Streams.Error | Should -BeNullOrEmpty
+    }
+
+    It 'navigue avec cdp et up depuis plusieurs dossiers et relit la racine locale' {
+        $settings = '$PsmuxWorkspace = @{ CodexWorkspacePath = $PSScriptRoot }'
+        Set-Content -LiteralPath $script:FixtureLocalProfile -Value $settings
+        $project = Join-Path -Path $caseDirectory -ChildPath 'projet [1]'
+        $null = New-Item -ItemType Directory -Path $project
+        $null = $shell.AddScript({
+            . $fixtureProfile
+            cdp 'projet [1]'
+            $PWD.Path
+            up
+            $PWD.Path
+            cdp 'projet [1]'
+            cdp
+            $PWD.Path
+            $PsmuxWorkspace.CodexWorkspacePath = Split-Path -Path $PWD.Path -Parent
+            cdp
+            $PWD.Path
+        })
+        @($shell.Invoke()) | Should -Be @($project, $caseDirectory, $caseDirectory, $TestDrive)
+        $shell.Streams.Error | Should -BeNullOrEmpty
     }
 
     It 'charge et recharge bkp et accepte un chemin positionnel' {
