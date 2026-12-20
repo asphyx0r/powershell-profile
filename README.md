@@ -79,6 +79,7 @@ Use `pwsh -NoProfile` for automation.
 | --- | --- | --- |
 | `g` | `git` | `g status -sb` |
 | `up` | `cd..` | `up` moves to the parent directory. |
+| `sdw` | `shutdown /s /t 0` | `sdw -WhatIf` previews **immediate shutdown**. |
 | `cx` | `codex` | `cx --version` |
 | `wg` | `winget` | `wg list` |
 | `pyt` | `python` | `pyt --version` |

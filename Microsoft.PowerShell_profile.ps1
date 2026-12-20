@@ -1540,6 +1540,21 @@ function Invoke-KebCurrentDirectory {
 
 Set-Alias -Name kb -Value Invoke-KebCurrentDirectory
 
+function Stop-LocalComputer {
+    <#
+    .SYNOPSIS
+        Demande l’arrêt immédiat du PC local, sans délai ni confirmation par défaut.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+
+    if ($PSCmdlet.ShouldProcess('Ordinateur local', 'Arrêter immédiatement')) {
+        shutdown.exe /s /t 0
+    }
+}
+
+Set-Alias -Name sdw -Value Stop-LocalComputer
+
 function Install-GitAlias {
     <#
     .SYNOPSIS

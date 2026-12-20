@@ -1075,6 +1075,27 @@ Describe 'Démarrage du profil interactif complet' {
         (Get-FileHash -LiteralPath $result[2]).Hash | Should -BeExactly $expectedHash
     }
 
+    It 'charge et recharge sdw sans arrêt et transmet uniquement les arguments prévus à la demande' {
+        $savedEnvironment['PATH'] = $env:PATH
+        $env:PATH = $caseDirectory
+        $null = $shell.AddScript({
+            $shutdownCalls = [Collections.Generic.List[object]]::new()
+            function Invoke-FixtureShutdown { $shutdownCalls.Add($args) }
+            Set-Alias -Name shutdown.exe -Value Invoke-FixtureShutdown -Option Constant
+            . $fixtureProfile
+            (Get-Alias -Name sdw).Definition
+            . Import-PowerShellProfile -Path $fixtureProfile
+            (Get-Alias -Name sdw).Definition
+            sdw -WhatIf
+            $shutdownCalls.Count
+            sdw
+            $shutdownCalls.Count
+            $shutdownCalls[0]
+        })
+        $shell.Invoke() | Should -BeExactly @('Stop-LocalComputer', 'Stop-LocalComputer', 0, 1, '/s', '/t', 0)
+        $shell.Streams.Error | Should -BeNullOrEmpty
+    }
+
     Context 'Alias kb' {
         BeforeEach {
             $stub = Join-Path $caseDirectory 'keb.ps1'
