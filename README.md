@@ -84,12 +84,29 @@ Use `pwsh -NoProfile` for automation.
 | `wg` | `winget` | `wg list` |
 | `pyt` | `python` | `pyt --version` |
 | `cdp` | `Set-ProjectLocation` | `cdp powershell-profile` |
+| `jump`, `jp` | `Set-FavoriteLocation` | `jump todo`, `jp 1` |
 | `z` | Jump to a known directory with zoxide | `z powershell` |
 | `zi` | Choose a known directory with fzf | `zi` |
 
 The external commands must be available on your `PATH`. The `g` alias uses
 your existing Git configuration. For example, `g st` runs `git status -sb`
 if you have configured the `st` alias provided by `Install-GitAlias`.
+
+### Go to a favorite directory with jump or jp
+
+Run `jump` or `jp` without arguments to list favorites by number without
+changing directories. With the supplied settings, `jump todo` and `jp 1`
+both open the TODO directory. Use `jp 5 -WhatIf` to preview a move.
+
+Edit `$FavoriteLocations` in `Microsoft.PowerShell_profile.local.ps1`
+beside the profile. Each entry has a unique positive integer `Id`, a unique
+`Alias` made of letters and digits with at least one letter, and an absolute
+directory `Path`. Names are case-insensitive and must match in full.
+Reordering entries keeps their numbers intact.
+
+Only the selected directory needs to be accessible. An unknown name or
+number, an invalid configuration or an inaccessible destination raises an
+error and leaves the current directory unchanged. No directory is created.
 
 ### Change projects with cdp
 

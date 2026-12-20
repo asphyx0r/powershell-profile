@@ -639,6 +639,8 @@ Describe 'Chargement isolé et non-régression' {
                         CodexCommandPresent = (Test-Path -LiteralPath Function:\psmux-codex)
                         KebAliasPresent = (Test-Path -LiteralPath Alias:\kb)
                         ProjectAliasPresent = (Test-Path -LiteralPath Alias:\cdp)
+                        JumpAliasPresent = (Test-Path -LiteralPath Alias:\jump)
+                        JpAliasPresent = (Test-Path -LiteralPath Alias:\jp)
                         ProfileVersionPresent = ($null -ne $ExecutionContext.SessionState.PSVariable.Get('PowerShellProfileVersion'))
                         GuardFunctionPresent = (Test-Path -LiteralPath Function:\Test-ProfileInteractiveSession)
                         ShellAdminCommandPresent = (Test-Path -LiteralPath Function:\Get-ShellAdminStatus)
@@ -672,6 +674,8 @@ Describe 'Chargement isolé et non-régression' {
             $result[0].CodexCommandPresent | Should -BeFalse
             $result[0].KebAliasPresent | Should -BeFalse
             $result[0].ProjectAliasPresent | Should -BeFalse
+            $result[0].JumpAliasPresent | Should -BeFalse
+            $result[0].JpAliasPresent | Should -BeFalse
             $result[0].ProfileVersionPresent | Should -BeFalse
             $result[0].GuardFunctionPresent | Should -BeFalse
             $result[0].ShellAdminCommandPresent | Should -BeFalse
@@ -752,6 +756,75 @@ Describe 'Installation des alias Git' {
         Set-Content -LiteralPath "$env:GIT_CONFIG_GLOBAL.lock" -Value ''
         { Install-GitAlias 2>$null } | Should -Throw '*écriture*'
         $env:GIT_CONFIG_GLOBAL | Should -Not -Exist
+    }
+}
+
+Describe 'Set-FavoriteLocation' {
+    BeforeEach {
+        $root = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $FavoriteLocations = @(
+            [pscustomobject]@{ Id = 10; Alias = 'offline'; Path = "$root\absent" }
+            [pscustomobject]@{ Id = 2; Alias = 'test2'; Path = $root }
+        )
+        $null = New-Item -ItemType Directory -Path $FavoriteLocations[1].Path
+        Push-Location -LiteralPath $TestDrive
+    }
+
+    AfterEach { Pop-Location }
+
+    It 'trie les numéros et accepte un nom alphanumérique sans tenir compte de la casse' {
+        (Set-FavoriteLocation).Id | Should -Be @(2, 10)
+        Set-FavoriteLocation -Name TEST2 | Should -BeNullOrEmpty
+        $PWD.Path | Should -Be $root
+    }
+
+    It 'refuse le favori inconnu <Name> avec un rappel sans changer de dossier' -ForEach @(
+        @{ Name = 'toto' }
+        @{ Name = '9' }
+        @{ Name = 'test*' }
+        @{ Name = '..' }
+    ) {
+        { Set-FavoriteLocation -Name $Name } | Should -Throw "*inconnu*$Name*jump*jp*"
+        $PWD.Path | Should -Be $TestDrive
+    }
+
+    It 'refuse les doublons et les entrées ambiguës ou invalides (<Field> = <Value>)' -ForEach @(
+        @{ Field = 'Id'; Value = 2 }
+        @{ Field = 'Id'; Value = 0 }
+        @{ Field = 'Alias'; Value = 'TEST2' }
+        @{ Field = 'Alias'; Value = '3' }
+        @{ Field = 'Alias'; Value = 'a-b' }
+        @{ Field = 'Path'; Value = '..' }
+    ) {
+        $FavoriteLocations[0].$Field = $Value
+        { Set-FavoriteLocation } | Should -Throw '*Configuration des favoris*'
+        { Set-FavoriteLocation -Name 2 } | Should -Throw '*Configuration des favoris*'
+        $PWD.Path | Should -Be $TestDrive
+    }
+
+    It 'signale un dossier absent ou un fichier sans créer de dossier ni se déplacer' {
+        $path = $FavoriteLocations[0].Path
+        { Set-FavoriteLocation -Name offline } | Should -Throw "*$path*"
+        Test-Path -LiteralPath $path | Should -BeFalse
+        $null = New-Item -ItemType File -Path $path
+        { Set-FavoriteLocation -Name 10 } | Should -Throw "*$path*"
+        $PWD.Path | Should -Be $TestDrive
+    }
+
+    It 'laisse la liste et les autres favoris disponibles si un lecteur est déconnecté' {
+        Mock Set-Location { throw [System.Management.Automation.DriveNotFoundException]::new() } -ParameterFilter {
+            $LiteralPath -eq "$root\absent"
+        }
+        (Set-FavoriteLocation).Count | Should -Be 2
+        { Set-FavoriteLocation -Name 10 } | Should -Throw '*absent*'
+        $PWD.Path | Should -Be $TestDrive
+        Set-FavoriteLocation -Name 2
+        $PWD.Path | Should -Be $root
+    }
+
+    It 'respecte WhatIf sans changer de dossier' {
+        Set-FavoriteLocation -Name 2 -WhatIf
+        $PWD.Path | Should -Be $TestDrive
     }
 }
 
@@ -1020,9 +1093,9 @@ Describe 'Démarrage du profil interactif complet' {
         $shell.Streams.Error | Should -BeNullOrEmpty
     }
 
-    It 'charge et recharge les six raccourcis interactifs' {
+    It 'charge et recharge les raccourcis interactifs' {
         $null = $shell.AddScript({
-            $names = 'g', 'up', 'cx', 'wg', 'pyt', 'cdp'
+            $names = 'g', 'up', 'cx', 'wg', 'pyt', 'cdp', 'jump', 'jp'
             . $fixtureProfile
             foreach ($name in $names) {
                 (Get-Alias -Name $name).Definition
@@ -1031,9 +1104,65 @@ Describe 'Démarrage du profil interactif complet' {
             . Import-PowerShellProfile -Path $fixtureProfile
             foreach ($name in $names) { (Get-Alias -Name $name).Definition }
         })
-        $targets = 'git', 'cd..', 'codex', 'winget', 'python', 'Set-ProjectLocation'
+        $targets = 'git', 'cd..', 'codex', 'winget', 'python', 'Set-ProjectLocation',
+            'Set-FavoriteLocation', 'Set-FavoriteLocation'
         @($shell.Invoke()) | Should -BeExactly ($targets + $targets)
         $shell.Streams.Error | Should -BeNullOrEmpty
+    }
+
+    It 'liste les cinq favoris et les rejoint par nom et numéro avec <Command>' -ForEach @(
+        @{ Command = 'jump' }
+        @{ Command = 'jp' }
+    ) {
+        $names = 'todo', 'temp', 'drive', 'grade', 'jd'
+        $favorites = for ($i = 1; $i -le $names.Count; $i++) {
+            $path = Join-Path -Path $caseDirectory -ChildPath "favori [$i]"
+            $null = New-Item -ItemType Directory -Path $path
+            [pscustomobject]@{ Id = $i; Alias = $names[$i - 1]; Path = $path }
+        }
+        Set-Content -LiteralPath $script:FixtureLocalProfile -Value '$FavoriteLocations = $entries'
+        $null = $shell.AddScript({
+            param($command, $entries, $start)
+            . $fixtureProfile
+            Set-Location -LiteralPath $start
+            $list = @(& $command)
+            $afterList = $PWD.Path
+            $visited = foreach ($entry in $entries) {
+                foreach ($key in $entry.Alias, $entry.Id) {
+                    Set-Location -LiteralPath $start
+                    & $command $key
+                    $PWD.Path
+                }
+            }
+            [pscustomobject]@{ List = $list; AfterList = $afterList; Visited = $visited }
+        }).AddArgument($Command).AddArgument($favorites).AddArgument($caseDirectory)
+        $result = $shell.Invoke()[0]
+        $shell.Streams.Error | Should -BeNullOrEmpty
+        $result.List[0].PSObject.Properties.Name | Should -BeExactly @('Id', 'Alias', 'Path')
+        $result.List.Id | Should -Be @(1..5)
+        $result.List.Alias | Should -BeExactly $names
+        $result.List.Path | Should -Be $favorites.Path
+        $result.AfterList | Should -Be $caseDirectory
+        $expected = foreach ($entry in $favorites) { $entry.Path, $entry.Path }
+        $result.Visited | Should -Be $expected
+    }
+
+    It 'oublie les favoris si le fichier local disparaît au rechargement' {
+        Set-Content -LiteralPath $script:FixtureLocalProfile -Value @'
+$FavoriteLocations = @([pscustomobject]@{ Id = 1; Alias = 'test'; Path = $PSScriptRoot })
+'@
+        $null = $shell.AddScript({
+            param($localPath)
+            . $fixtureProfile
+            (jp).Alias
+            Remove-Item -LiteralPath $localPath
+            . Import-PowerShellProfile -Path $fixtureProfile
+            try { jump 1 } catch { $_.Exception.Message }
+        }).AddArgument($script:FixtureLocalProfile)
+        $result = @($shell.Invoke())
+        $shell.Streams.Error | Should -BeNullOrEmpty
+        $result[0] | Should -BeExactly 'test'
+        $result[1] | Should -Match 'Aucun favori'
     }
 
     It 'navigue avec cdp et up depuis plusieurs dossiers et relit la racine locale' {

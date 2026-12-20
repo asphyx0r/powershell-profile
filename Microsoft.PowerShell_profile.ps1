@@ -1469,6 +1469,71 @@ function Set-ProjectLocation {
 
 Set-Alias -Name cdp -Value Set-ProjectLocation
 
+function Set-FavoriteLocation {
+    <#
+    .SYNOPSIS
+        Rejoint un répertoire favori du profil local ou liste les favoris par numéro.
+    .PARAMETER Name
+        Nom complet du favori, sans distinction de casse, ou numéro unique.
+        Sans argument, affiche les favoris sans changer de répertoire.
+    .EXAMPLE
+        jump
+    .EXAMPLE
+        jump todo
+    .EXAMPLE
+        jp 1
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Position = 0)]
+        [ValidateNotNullOrEmpty()]
+        [string] $Name
+    )
+
+    if (-not $FavoriteLocations) {
+        throw 'Aucun favori configuré. Définissez $FavoriteLocations dans Microsoft.PowerShell_profile.local.ps1.'
+    }
+
+    $byKey = @{}
+    foreach ($favorite in $FavoriteLocations) {
+        if ($favorite.Id -isnot [int] -or $favorite.Id -lt 1 -or
+            $favorite.Alias -isnot [string] -or $favorite.Alias -notmatch '\A[a-z0-9]+\z' -or
+            $favorite.Alias -notmatch '[a-z]' -or
+            $favorite.Path -isnot [string] -or -not [IO.Path]::IsPathFullyQualified($favorite.Path)) {
+            throw 'Configuration des favoris invalide. Vérifiez le numéro, le nom et le chemin absolu.'
+        }
+        foreach ($key in [string] $favorite.Id, $favorite.Alias) {
+            if ($byKey.ContainsKey($key)) {
+                throw "Configuration des favoris invalide. Identifiant « $key » en double."
+            }
+            $byKey[$key] = $favorite
+        }
+    }
+
+    if (-not $PSBoundParameters.ContainsKey('Name')) {
+        $FavoriteLocations | Sort-Object -Property Id
+        return
+    }
+    if (-not $byKey.ContainsKey($Name)) {
+        throw "Favori inconnu « $Name ». Exécutez jump ou jp pour afficher les favoris disponibles."
+    }
+
+    $destination = $byKey[$Name].Path
+    if ($PSCmdlet.ShouldProcess($destination, 'Changer de répertoire')) {
+        try {
+            Set-Location -LiteralPath $destination -ErrorAction Stop
+        }
+        catch {
+            $locationError = $_
+            throw "Favori « $Name » inaccessible ('$destination'). $($locationError.Exception.Message)"
+        }
+    }
+}
+
+Set-Alias -Name jump -Value Set-FavoriteLocation
+Set-Alias -Name jp -Value Set-FavoriteLocation
+
 function Backup-File {
     <#
     .SYNOPSIS
@@ -1675,6 +1740,7 @@ function Initialize-ProfileZoxide {
 # Ce fichier permet de séparer les réglages propres à une machine du profil
 # principal. Il peut être exclu d'un dépôt Git.
 $PsmuxWorkspace = $null
+$FavoriteLocations = $null
 if (Test-Path -LiteralPath "$PSScriptRoot/Microsoft.PowerShell_profile.local.ps1" -PathType Leaf) {
     try {
         . "$PSScriptRoot/Microsoft.PowerShell_profile.local.ps1"
