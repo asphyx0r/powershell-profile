@@ -1605,6 +1605,39 @@ function Invoke-KebCurrentDirectory {
 
 Set-Alias -Name kb -Value Invoke-KebCurrentDirectory
 
+function Repair-Keb {
+    <#
+    .SYNOPSIS
+        Répare l'installation npm globale de @frycz/keb lorsque keb.exe est introuvable.
+    .EXAMPLE
+        fixkb
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+
+    if (-not $PSCmdlet.ShouldProcess('@frycz/keb', "Réparer l'installation npm globale")) { return }
+
+    $npmArguments = @(
+        'rebuild', '--global', '@frycz/keb', '--allow-scripts=@frycz/keb',
+        '--ignore-scripts=false', '--foreground-scripts'
+    )
+    $PSNativeCommandUseErrorActionPreference = $false
+    $savedPSModulePath = $env:PSModulePath
+    try {
+        # L'installateur de keb utilise Expand-Archive dans Windows PowerShell avec ses propres modules.
+        $env:PSModulePath = $null
+        npm @npmArguments
+        if ($LASTEXITCODE -ne 0) {
+            throw "La réparation npm a échoué : code $LASTEXITCODE."
+        }
+    }
+    finally {
+        $env:PSModulePath = $savedPSModulePath
+    }
+}
+
+Set-Alias -Name fixkb -Value Repair-Keb
+
 function Stop-LocalComputer {
     <#
     .SYNOPSIS

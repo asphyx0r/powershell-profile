@@ -212,6 +212,21 @@ kb -n
 and has no built-in undo. Each call uses the current directory. The alias
 rejects all other arguments before starting `keb`.
 
+### Repair keb with fixkb
+
+If `keb` reports `ENOENT` for `keb.exe` after an update, run `fixkb` (an alias
+for `Repair-Keb`). It requires npm on your `PATH` and a global installation
+of `@frycz/keb`.
+
+```powershell
+fixkb
+```
+
+This runs the package's npm rebuild scripts, which can download the missing
+executable. It restores `PSModulePath` even if npm fails and reports any
+nonzero exit code. Use `fixkb -WhatIf` to preview the repair without running
+npm. Neither command renames files.
+
 ### Optional PSMux workspace
 
 To customize the workspace, edit `Microsoft.PowerShell_profile.local.ps1`

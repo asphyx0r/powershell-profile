@@ -638,6 +638,7 @@ Describe 'Chargement isolé et non-régression' {
                         ToolsLoaded = @(Get-Module Pester, PSScriptAnalyzer, 'posh-git', PSReadLine).Count
                         CodexCommandPresent = (Test-Path -LiteralPath Function:\psmux-codex)
                         KebAliasPresent = (Test-Path -LiteralPath Alias:\kb)
+                        RepairKebAliasPresent = (Test-Path -LiteralPath Alias:\fixkb)
                         ProjectAliasPresent = (Test-Path -LiteralPath Alias:\cdp)
                         JumpAliasPresent = (Test-Path -LiteralPath Alias:\jump)
                         JpAliasPresent = (Test-Path -LiteralPath Alias:\jp)
@@ -673,6 +674,7 @@ Describe 'Chargement isolé et non-régression' {
             $result[0].ErrorPreferenceUnchanged | Should -BeTrue
             $result[0].CodexCommandPresent | Should -BeFalse
             $result[0].KebAliasPresent | Should -BeFalse
+            $result[0].RepairKebAliasPresent | Should -BeFalse
             $result[0].ProjectAliasPresent | Should -BeFalse
             $result[0].JumpAliasPresent | Should -BeFalse
             $result[0].JpAliasPresent | Should -BeFalse
@@ -1303,6 +1305,73 @@ exit $kebStatus
             })
             @($shell.Invoke()) | Should -Be @('keb')
             $shell.Streams.Error | Should -BeNullOrEmpty
+        }
+    }
+
+    Context 'Alias fixkb' {
+        BeforeEach {
+            $stub = Join-Path $caseDirectory 'npm.ps1'
+            Set-Content -LiteralPath $stub -Value @'
+$npmCalls.Add([pscustomobject]@{ Arguments = $args; ModulePath = $env:PSModulePath })
+exit $npmStatus
+'@
+            $shell.Runspace.SessionStateProxy.SetVariable('npmCalls', [Collections.Generic.List[object]]::new())
+            $null = $shell.AddScript({
+                param($stub)
+                Set-Alias -Name npm -Value $stub
+                Set-Alias -Name keb -Value $stub
+                . $fixtureProfile
+            }).AddArgument($stub).Invoke()
+            $shell.Commands.Clear()
+        }
+
+        It 'charge et recharge fixkb sans lancer npm ou keb, même en simulation' {
+            $null = $shell.AddScript({
+                (Get-Alias -Name fixkb).Definition
+                . Import-PowerShellProfile -Path $fixtureProfile
+                (Get-Alias -Name fixkb).Definition
+                fixkb -WhatIf
+                $npmCalls.Count
+            })
+            @($shell.Invoke()) | Should -Be @('Repair-Keb', 'Repair-Keb', 0)
+            $shell.Streams.Error | Should -BeNullOrEmpty
+        }
+
+        It 'reconstruit uniquement @frycz/keb et restaure PSModulePath après le code <Status>' -ForEach @(
+            @{ Status = 0 }
+            @{ Status = 7 }
+        ) {
+            $before = $env:PSModulePath
+            $shell.Runspace.SessionStateProxy.SetVariable('npmStatus', $Status)
+            $null = $shell.AddScript({ fixkb })
+            if ($Status -eq 0) {
+                $null = $shell.Invoke()
+                $shell.Streams.Error | Should -BeNullOrEmpty
+            }
+            else {
+                { $shell.Invoke() } | Should -Throw '*La réparation npm a échoué : code 7.*'
+            }
+            $calls = $shell.Runspace.SessionStateProxy.GetVariable('npmCalls')
+            $calls.Count | Should -Be 1
+            ($null -eq $calls[0].ModulePath) | Should -BeTrue
+            $calls[0].Arguments | Should -BeExactly @(
+                'rebuild', '--global', '@frycz/keb', '--allow-scripts=@frycz/keb',
+                '--ignore-scripts=false', '--foreground-scripts'
+            )
+            $env:PSModulePath | Should -BeExactly $before
+        }
+
+        It 'restaure PSModulePath si npm est introuvable' {
+            $before = $env:PSModulePath
+            $savedEnvironment['PATH'] = $env:PATH
+            $env:PATH = ''
+            $null = $shell.AddScript({
+                Remove-Alias -Name npm
+                try { fixkb }
+                catch [System.Management.Automation.CommandNotFoundException] { $_.Exception.CommandName }
+            })
+            @($shell.Invoke()) | Should -Be @('npm')
+            $env:PSModulePath | Should -BeExactly $before
         }
     }
 
