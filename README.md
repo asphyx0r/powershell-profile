@@ -519,3 +519,13 @@ and a precise singular noun in PascalCase.
   first looks for `Initialize-PsmuxWorkspace.ps1` beside the profile. It also
   supports packages that supply only `psmux-init.ps1`, installing that file
   as `Psmux-Init.ps1` on Windows and `psmux-init.ps1` on other platforms.
+
+## Releases and support
+
+Repository tags identify the whole project. The profile, the PSMux
+companion and the installer report their own versions. See the
+[change history](CHANGELOG.md) for the commits in each release.
+
+Report problems in the [issue tracker](https://github.com/asphyx0r/powershell-profile/issues).
+Remove personal paths, conversation IDs and terminal output before posting.
+This repository does not specify a license.
