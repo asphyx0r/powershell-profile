@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "pwsh.exe -NoLogo -NoProfile -NonInteractive -Command \"& (Join-Path (Split-Path -Parent (Get-Variable -Name PROFILE -ValueOnly)) 'Initialize-PsmuxWorkspace.ps1') -SaveCodexSession\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

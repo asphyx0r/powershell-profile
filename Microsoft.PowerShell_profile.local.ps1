@@ -1,4 +1,6 @@
 Set-Variable -Name PsmuxWorkspace -Scope Local -Value @{
+    EnableSessionRestore = $true
+    EnableCodexResume    = $true
     MainToolsPath      = 'G:\Mon Drive\Tools'
     CodexWorkspacePath = 'C:\codex'
     GDrivePath         = 'G:\Mon Drive'

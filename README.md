@@ -243,9 +243,9 @@ $PsmuxWorkspace = @{
 
 Opening an interactive console outside PSMux calls `Start-PsmuxWorkspace`.
 You can also run this function manually. It executes the companion once.
-With the required paths configured, the companion creates any missing
-sessions and attaches to `main`. It looks for the `codex` executable only
-when it needs to create that session.
+With the required paths configured, the companion creates missing `main`
+and `codex` sessions and attaches to `main`. It resolves the `codex`
+executable when creating the session or resuming Codex.
 
 The initial PowerShell console displays the profile version and Windows
 administrator status before starting PSMux. New PowerShell panes keep the
@@ -280,9 +280,10 @@ If the startup function is missing, the profile reports an error. If
 unavailable, a warning explains the cause and the PowerShell prompt remains
 available.
 
-Capture of the Codex pane is disabled by default. To record a **new** Codex
-session, add these settings after the workspace definition. Choose an existing
-directory on a local Windows volume that supports access control.
+Capture of the Codex pane is disabled by default. To record a new or
+resumed Codex session, add these settings after the workspace
+definition. Choose an existing directory on a local Windows volume that
+supports access control.
 
 ```powershell
 $PsmuxWorkspace.EnableCodexCapture = $true
@@ -300,6 +301,86 @@ Install the included [.psmux.conf](.psmux.conf) separately as
 settings. The configuration expects the external PPM plugin manager at
 `~/.psmux/plugins/ppm/plugin.conf` and lists the continuum, logging and
 resurrect plugins.
+
+### Restore PSMux after a restart
+
+The repository's local settings enable both options below. If you maintain
+your own local settings, add them after the workspace definition. Each
+option defaults to `$false` when omitted.
+
+```powershell
+$PsmuxWorkspace.EnableSessionRestore = $true
+$PsmuxWorkspace.EnableCodexResume = $true
+```
+
+Keep Continuum's periodic saves enabled (15 minutes by default). Leave
+`@continuum-restore`, `@continuum-boot` and `@resurrect-overwrite` off.
+To save immediately before restarting, press `Ctrl+B` then `Ctrl+S` with
+the default bindings.
+
+On the first interactive launch outside PSMux, the profile checks for
+**any** running session. If none exists, it uses the installed
+`psmux-resurrect/scripts/restore.ps1` plugin to restore all sessions from
+the version 2 snapshot referenced by `$HOME/.psmux/resurrect/last`.
+This also applies after you close every session manually. Use only trusted
+plugins and snapshots. Resurrect can restart programs from its process list.
+
+Startup checks the restored windows and panes, creates only missing
+`main` and `codex` sessions and attaches to `main`. It preserves the active
+window in an existing or restored `main`. A newly created `main` opens on
+`git`. When the window size is unchanged, the profile corrects a one-row
+shift observed with PSMux 3.4.0 in two vertically stacked panes.
+
+If the plugin or snapshot is missing or invalid, startup falls back to
+normal creation with the configured directories. Make sure mapped drives
+are available before opening PowerShell. A missing pane directory prevents
+automatic restoration. After a partial restore, inspect any warnings.
+Existing sessions are never rebuilt to repair a missing pane.
+
+With both options enabled, the profile resumes Codex in the unique pane
+titled `agent: codex` in the restored `codex:agent` window. The snapshot
+must identify the foreground program as `codex` or `node_repl` (with or
+without `.exe`). For `node_repl`, a valid Codex session ID for the saved
+directory is also required. Without it, the pane stays idle.
+
+The restored session must be unattached with an idle PowerShell prompt
+in the saved directory. If a check fails, the profile leaves the pane
+alone. A newly created session still starts `codex` normally. Setting
+`EnableCodexResume` to `$false` leaves the restored shell alone.
+
+### Resume the Codex conversation by ID
+
+The optional [SessionStart hook](tools/psmux-codex-hooks.json) associates
+the agent pane with its conversation. The profile installer leaves Codex
+configuration untouched.
+
+1. Install the profile and companion together. The hook locates
+   `Initialize-PsmuxWorkspace.ps1` beside the PowerShell 7 console profile.
+2. Merge the template's `SessionStart` entry into `$CODEX_HOME/hooks.json`
+   (default `$HOME/.codex/hooks.json`). Preserve other hooks and avoid
+   duplicate registrations. If you already use inline hooks in
+   `config.toml`, use the corresponding
+   [Codex hook configuration](https://developers.openai.com/codex/hooks/).
+3. Review the command in `/hooks` and trust it in Codex CLI. Start or
+   resume a conversation in the agent pane after approval. An already
+   running conversation is not recorded retroactively.
+
+The hook checks the PSMux session, pane ID, title, foreground program
+and working directory. When PSMux reports `pwsh`, `psmux` or `node_repl`,
+the hook also verifies that Codex started it in that pane.
+It replaces `$HOME/.psmux/codex-session.json`
+atomically with the UUID, directory and UTC update time. It does not
+store conversation text or require terminal capture.
+
+With a matching record, the companion runs `codex resume <UUID>` inside
+the restored pane. If the record is missing, invalid or for a different
+directory, only a snapshot that identifies `codex` directly opens the
+`codex resume` picker. A failed lookup (CLI exit code 1) also opens the
+picker once. The profile never selects a conversation by recency.
+
+To stop recording, disable the hook in `/hooks`. If you remove the hook,
+also remove the saved association to avoid resuming an old conversation
+in the same directory.
 
 ### Runtime dependency references
 
